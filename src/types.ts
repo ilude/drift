@@ -145,6 +145,10 @@ export interface MissionStep {
 	target?: string;
 	itemId?: string;
 	quantity?: number;
+	/** Fractional cargo transfer weight carried into the next tick. */
+	cargoTransferRemainderKg?: number;
+	/** Quantity already unloaded during this execution of the step. */
+	cargoUnloadProgress?: number;
 }
 
 export type CommandCondition =
@@ -445,6 +449,16 @@ export interface PendingTransfer {
 
 // --- Body entry discriminated union ---
 
+export interface AsteroidOrbitData {
+	angle: number;
+	radiusWorld: number;
+	speed: number;
+	cosInc: number;
+	sinInc: number;
+	cosNode: number;
+	sinNode: number;
+}
+
 interface BaseEntry {
 	mesh: THREE.Mesh;
 	selRing: THREE.Mesh;
@@ -465,6 +479,8 @@ interface BaseEntry {
 	screenSize: number;
 	geomLevels: THREE.SphereGeometry[] | null;
 	lodLevel: number;
+	/** Exact orbital state used by asteroid belt proxies. */
+	asteroidOrbit?: AsteroidOrbitData;
 }
 
 export interface PlanetEntry extends BaseEntry {

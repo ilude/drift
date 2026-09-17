@@ -5,13 +5,14 @@ import { describe, expect, it, vi } from "vitest";
 
 import { GameClock } from "../core/game-clock";
 import { state } from "../core/state";
-import type { ResourceDeposit, ShipEntry } from "../types";
+import type { BodyEntry, ResourceDeposit, ShipEntry } from "../types";
 import {
 	classifyMiningValue,
 	formatAccessibilityBar,
 	formatShipAction,
 	formatShipDuration,
 	getZoomDistance,
+	selectBody,
 } from "../ui/selection";
 
 vi.mock("../rendering/scene", () => ({
@@ -265,6 +266,54 @@ describe("formatAccessibilityBar", () => {
 			expect(result).toHaveLength(7);
 			expect(result).toMatch(/^\[.{5}\]$/);
 		}
+	});
+});
+
+describe("selected-body resource panel", () => {
+	it("hides deep deposits and their value at level 1, then includes them at level 3", () => {
+		document.body.innerHTML = `
+			<div id="info-panel"></div>
+			<div id="info-title"></div>
+			<div id="info-type"></div>
+			<div id="info-resources-section" class="hidden"></div>
+			<div id="info-survey-status"></div>
+			<div id="info-resources-list"></div>
+		`;
+
+		const survey = {
+			surveyLevel: 1,
+			deposits: [
+				{ resourceId: "iron", quantity: 1_000, accessibility: 1, mined: 0, minSurveyLevel: 1 },
+				{
+					resourceId: "palladium",
+					quantity: 200_000,
+					accessibility: 1,
+					mined: 0,
+					minSurveyLevel: 3,
+				},
+			],
+		};
+		const entry = {
+			data: { name: "Surveyed Planet", type: "Planet", color: "#fff", moons: [] },
+			isMoon: false,
+			isShip: false,
+			isComet: false,
+			mesh: { position: { x: 0, y: 0, z: 0 } },
+			selRing: { material: { opacity: 0 } },
+			survey,
+		} as unknown as BodyEntry;
+
+		state.selectedBody = null;
+		selectBody(entry);
+		const list = document.getElementById("info-resources-list");
+		expect(list?.textContent).toContain("Iron");
+		expect(list?.textContent).not.toContain("Palladium");
+		expect(list?.textContent).toContain("Mining Value: Low");
+
+		survey.surveyLevel = 3;
+		selectBody(entry);
+		expect(list?.textContent).toContain("Palladium");
+		expect(list?.textContent).toContain("Mining Value: High");
 	});
 });
 

@@ -347,4 +347,34 @@ describe("findAffordableAccelG", () => {
 		expect(result.totalFuelKg).toBeLessThanOrEqual(budget);
 		expect(result.transferDays).toBeGreaterThan(fullCost.transferDays);
 	});
+
+	it("finds the affordable middle when both throttle bounds are too costly", () => {
+		const isp = 100_000;
+		const minAccel = 0.001;
+		const maxAccel = 10;
+		const budget = 3_500;
+		expect(computeTotalFuelCost(distKm, minAccel, isp, 5_000, 50_000).totalFuelKg).toBeGreaterThan(
+			budget,
+		);
+		expect(computeTotalFuelCost(distKm, maxAccel, isp, 5_000, 50_000).totalFuelKg).toBeGreaterThan(
+			budget,
+		);
+		expect(computeTotalFuelCost(distKm, 0.01, isp, 5_000, 50_000).totalFuelKg).toBeLessThan(budget);
+
+		const result = findAffordableAccelG(
+			distKm,
+			isp,
+			5_000,
+			50_000,
+			maxAccel,
+			budget,
+			1.0,
+			1.0,
+			minAccel,
+		);
+		if (!result) throw new Error("expected non-null result");
+		expect(result.accelG).toBeGreaterThan(0.01);
+		expect(result.accelG).toBeLessThan(maxAccel);
+		expect(result.totalFuelKg).toBeLessThanOrEqual(budget);
+	});
 });

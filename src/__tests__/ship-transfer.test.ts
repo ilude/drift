@@ -1,6 +1,7 @@
 /**
  * @vitest-environment jsdom
  */
+import * as THREE from "three";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../rendering/scene", () => ({
@@ -12,15 +13,17 @@ vi.mock("../rendering/scene", () => ({
 
 import { rebuildEntityMaps } from "../core/entities";
 import { state } from "../core/state";
-import { keplerRadius, meanToTrue, orbitSpeed, scaleDist } from "../math/orbit";
+import { inclinedPosition, keplerRadius, meanToTrue, orbitSpeed, scaleDist } from "../math/orbit";
 import { distanceKmBetween } from "../math/transfer";
 import {
+	asteroidProxy,
 	completeTransferState,
 	computeHermiteKnots,
 	hermiteDerivative,
 	hermiteEval,
 	predictTargetWorld,
 	setOnTransferComplete,
+	updateTransferCue,
 } from "../rendering/ship-transfer";
 import type { BodyEntry, PlanetEntry, ShipEntry } from "../types";
 
@@ -227,6 +230,46 @@ describe("predictTargetWorld", () => {
 	});
 });
 
+describe("inclined asteroid proxy prediction", () => {
+	it("uses exact belt orientation and preserves changing Y in future predictions", () => {
+		const belt = {
+			positions: new Float32Array([100, 0, 0]),
+			angles: new Float32Array([0.25]),
+			radii: new Float32Array([100]),
+			speeds: new Float32Array([0.02]),
+			cosInc: new Float32Array([Math.cos(0.4)]),
+			sinInc: new Float32Array([Math.sin(0.4)]),
+			cosNode: new Float32Array([Math.cos(0.7)]),
+			sinNode: new Float32Array([Math.sin(0.7)]),
+		} as never;
+		const proxy = asteroidProxy(
+			{
+				designation: "AB-0001",
+				au: 2.5,
+				period: 3,
+				diameter: 10,
+				mass: 1,
+				beltIndex: 0,
+				survey: { surveyLevel: 0, deposits: [] },
+			},
+			belt,
+		);
+		const result = predictTargetWorld(proxy, 25);
+		const expected = inclinedPosition(
+			Math.cos(0.25 + 0.02 * 25) * 100,
+			Math.sin(0.25 + 0.02 * 25) * 100,
+			Math.cos(0.7),
+			Math.sin(0.7),
+			Math.cos(0.4),
+			Math.sin(0.4),
+		);
+		expect(result.x).toBeCloseTo(expected.x, 5);
+		expect(result.y).toBeCloseTo(expected.y, 5);
+		expect(result.z).toBeCloseTo(expected.z, 5);
+		expect(result.y).not.toBeCloseTo(0);
+	});
+});
+
 // ──────────────────────────────────────────────
 // computeHermiteKnots
 // ──────────────────────────────────────────────
@@ -280,6 +323,36 @@ describe("computeHermiteKnots", () => {
 		const knots = computeHermiteKnots(0, 0, 0, planet, 0);
 		expect(knots.p1y).toBeCloseTo(5);
 		expect(knots.t0y).not.toBe(0);
+	});
+});
+
+describe("transfer direction marker", () => {
+	it("points with acceleration then reverses for braking", () => {
+		const marker = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+		const userData = { transferMarker: marker };
+		const entry = {
+			mesh: { userData },
+			p0x: 0,
+			p0y: 0,
+			p0z: 0,
+			t0x: 10,
+			t0y: 0,
+			t0z: 0,
+			p1x: 20,
+			p1y: 0,
+			p1z: 0,
+			t1x: 10,
+			t1y: 0,
+			t1z: 0,
+		} as never;
+		updateTransferCue(entry, 0.25, 0.25);
+		const accelerating = new THREE.Vector3(0, 1, 0).applyQuaternion(marker.quaternion);
+		updateTransferCue(entry, 0.75, 0.75);
+		const braking = new THREE.Vector3(0, 1, 0).applyQuaternion(marker.quaternion);
+		expect(accelerating.x).toBeGreaterThan(0.9);
+		expect(braking.x).toBeLessThan(-0.9);
+		expect(userData).not.toHaveProperty("transferRoute");
+		expect(userData).not.toHaveProperty("transferFlipMarker");
 	});
 });
 

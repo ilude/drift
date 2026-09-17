@@ -38,7 +38,7 @@ Open http://localhost:5173 in your browser.
 - Fast local verification: `bun run verify:fast`
 - Full verification before handoff: `bun run verify`
 - Generated output: `dist/` should not be edited manually
-- Agent guidance: see [`AGENTS.md`](./AGENTS.md) and [`.claude/CLAUDE.md`](./.claude/CLAUDE.md)
+- Agent guidance: see [`AGENTS.md`](./AGENTS.md)
 
 ### Targeted Tests
 
@@ -55,7 +55,7 @@ bunx vitest run src/__tests__/orbit.test.ts
 - **Autonomous survey ships** — Ships with priority-ordered command trees that drive survey missions, refueling, crew R&R, and maintenance. Immediate command override for manual control.
 - **Multi-level surveys** — Three survey levels representing scan depth (surface → mid-depth → deep). 27 resource types across metals, volatiles, industrial, radioactive, and umbral categories. Deposit pools are scientifically grounded — gas giants yield He-3 and deuterium, icy moons yield water, C-type asteroids yield carbon and organics.
 - **Resource viewer** — Popout spreadsheet window for multi-monitor setups. Body×resource matrix with category tabs, sortable columns, and click-to-navigate.
-- **Brachistochrone transfers** — Hermite spline trajectories with station-keeping arrival. Engine tiers from 0.1g conventional to 200g exotic drives.
+- **Brachistochrone transfers** — Continuous accelerate/flip/brake motion with fixed predicted interception endpoints, directional thrust cues, and simulation-time-authoritative ETAs. Planned-route lines are hidden to keep the map uncluttered. Engine tiers from 0.1g conventional to 200g exotic drives.
 - **Colony system** — Per-body colonies with population, habitability, installations (repair yard, fuel depot, mine, lab, academy, construction factory, storage, shipyard), and stockpiles. Colony quality drives ship repair and refuel rates. Construction queue with BP-based project progress and resource costs. Colony warning notifications for understaffing, idle infrastructure, and resource-blocked construction.
 - **Ship simulation** — Crew morale decay, hull malfunction cascades (bathtub curve), gradual refueling/repair/shore leave, colony supply shuttles. Tanker ship with fleet refueling and tanker coordination (target ships hold orbit when a tanker is inbound). Configurable difficulty multipliers.
 - **Procedural textures** — Canvas-generated rocky, gas giant, ice giant, and moon surfaces. GLSL star shader with animated granulation.

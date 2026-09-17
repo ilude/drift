@@ -3,7 +3,6 @@
 // The commander (commander.ts) interprets these results and applies judgment overrides.
 
 import { computeTotalFuelCost } from "../math/ship-physics";
-import { distanceKmBetween } from "../math/transfer";
 import type {
 	BodyEntry,
 	CommandCondition,
@@ -27,6 +26,7 @@ import { getClaimedTargets, onIntentChange } from "./intents";
 import { err, ok } from "./result";
 import { resolveShipPhysics, resolveShipSensorLevel } from "./ship-utils";
 import { state } from "./state";
+import { physicalDistanceBetween } from "./transfers";
 import { seededRandom } from "./utils";
 
 export function checkCondition(condition: CommandCondition, ship: ShipEntry): boolean {
@@ -323,13 +323,23 @@ function tickMaintenanceAge(ship: ShipEntry, simDt: number, atColony: boolean): 
 	}
 }
 
-function tickFuelConsumption(ship: ShipEntry, simDt: number, atColony: boolean): void {
+function tickFuelConsumption(
+	ship: ShipEntry,
+	simDt: number,
+	simTime: number,
+	atColony: boolean,
+): void {
 	if (atColony || (ship.action.type === "refuel" && ship.shipState !== "transferring")) return;
 
 	if (ship.shipState === "transferring" && ship.transferTimeDays > 0) {
-		// Engine burn: consume transferFuelTotal proportionally over transfer duration
+		// Simulation time is the end of this tick: burn the interval's overlap with the transfer.
+		const tickStart = simTime - simDt;
+		const transferEnd = ship.transferStartTime + ship.transferTimeDays;
+		const burnStart = Math.max(tickStart, ship.transferStartTime);
+		const burnEnd = Math.min(simTime, transferEnd);
+		const burnDays = Math.max(0, burnEnd - burnStart);
 		const fuelPerDay = ship.transferFuelTotal / ship.transferTimeDays;
-		ship.fuelKg = Math.max(0, ship.fuelKg - fuelPerDay * simDt);
+		ship.fuelKg = Math.max(0, ship.fuelKg - fuelPerDay * burnDays);
 	} else {
 		// Station-keeping: 0.1%/day active, 0.05%/day idle (life support + thrusters)
 		const rate = ship.action.type !== null ? 0.001 : 0.0005;
@@ -386,7 +396,7 @@ export function tickShipSimulation(ship: ShipEntry, simDt: number, simTime: numb
 	tickActionRecovery(ship, simDt, isOrbiting, rates);
 	tickColonyServices(ship, simTime, simDt, atColony);
 	tickMaintenanceAge(ship, simDt, atColony);
-	tickFuelConsumption(ship, simDt, atColony);
+	tickFuelConsumption(ship, simDt, simTime, atColony);
 	tickMalfunctionCheck(ship, simDt);
 	tickRoutineMaintenance(ship, simDt);
 }
@@ -404,7 +414,7 @@ export function tankerRoundTripFuel(
 	tankerHost: BodyEntry,
 	targetHost: BodyEntry,
 ): number {
-	const distKm = distanceKmBetween(tankerHost, targetHost);
+	const distKm = physicalDistanceBetween(tankerHost, targetHost);
 	if (distKm < 1) return 0;
 	const physics = resolveShipPhysics(tanker);
 	const oneWay = computeTotalFuelCost(

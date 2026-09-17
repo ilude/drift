@@ -47,18 +47,16 @@ import {
 import { GameClock } from "./core/game-clock";
 import { publishIntent } from "./core/intents";
 import { addCoalescedNotification, addNotification } from "./core/notifications";
-import { resolveShipPhysics, resolveShipSensorLevel } from "./core/ship-utils";
+import { resolveShipSensorLevel } from "./core/ship-utils";
 import { gameLog, gameWarn, MASTER_SEED, state } from "./core/state";
+import { canAffordSurveyRoundTrip } from "./core/survey-fuel";
 import { advanceSurveyPlan, clearSurveyPlan } from "./core/survey-planner";
 import { setTransferHooks } from "./core/transfers";
 import { seededRandom } from "./core/utils";
 import { findEngineTier } from "./data/components";
 import { generateDeposits, generateEarthDeposits } from "./data/resources";
 import { getSolSystem } from "./data/sol-data";
-import { DIST_SCALE } from "./math/orbit";
 import { computeEngineStats, computeShipStats } from "./math/ship-design-calc";
-import { AU_TO_KM, checkTransferKm } from "./math/ship-physics";
-import { isTransferComplete } from "./math/transfer";
 import { SURVEYED_ASTEROID_COLOR } from "./rendering/bodies";
 import {
 	createAsteroidBelts,
@@ -72,7 +70,7 @@ import {
 import { camera, cometGroup, controls, renderer, scene, trailGroups } from "./rendering/scene";
 import {
 	asteroidProxy,
-	completeTransferState,
+	clearTransferVisuals,
 	initiateTransfer,
 	setOnTransferComplete,
 	showTransferStatus,
@@ -358,6 +356,7 @@ function teardownSystem(): void {
 			(entry.trail.line.material as THREE.Material).dispose();
 		}
 		if (isShipEntry(entry)) {
+			clearTransferVisuals(entry);
 			if (entry.tailLine) {
 				scene.remove(entry.tailLine);
 				entry.tailLine.geometry.dispose();
@@ -577,6 +576,7 @@ function completeSurvey(ship: ShipEntry): void {
 	const [body, bodyFound] = findBody(bodyName);
 	if (bodyFound && isSurveyable(body)) {
 		completeSurveyBody(body);
+		buildBodyList();
 	} else {
 		completeSurveyAsteroid(bodyName);
 	}
@@ -586,38 +586,21 @@ function completeSurvey(ship: ShipEntry): void {
 	pushResourceUpdate();
 }
 
-/** Compute AU of a body from its world position or data.distance. */
-function bodyAU(body: BodyEntry): number {
-	if (body.data.distance > 0 && !body.isMoon) return body.data.distance;
-	const { x, y, z } = body.mesh.position;
-	return (Math.hypot(x, y, z) / DIST_SCALE) ** 2;
-}
-
-/** Compute distance in km between two bodies. */
-function bodyDistanceKm(a: BodyEntry, b: BodyEntry): number {
-	return Math.abs(bodyAU(b) - bodyAU(a)) * AU_TO_KM;
-}
-
 /** Check if ship has enough fuel for a hop to target AND return to nearest colony. */
 function canAffordRoundTrip(ship: ShipEntry, target: BodyEntry): boolean {
 	const [hostResolved, hostFound] = resolveEntity(ship.hostPlanetName);
-	if (!hostFound) return false;
+	const hostBody =
+		hostResolved?.bodyEntry ??
+		(hostFound && hostResolved?.asteroidHit
+			? asteroidProxy(hostResolved.asteroidHit.asteroid, hostResolved.asteroidHit.beltEntry)
+			: null);
 	const [colony, colonyFound] = getNearestColonyForShip(ship);
-	if (!colonyFound) return false;
-
-	// Fuel cost: host → target
-	const distToTarget = Math.abs(bodyAU(target) - hostResolved.distance) * AU_TO_KM;
-	const leg1 = checkTransferKm(distToTarget, resolveShipPhysics(ship));
-	if (!leg1.feasible) return false;
-
-	// Fuel cost: target → colony (with remaining fuel after leg 1)
-	const fuelAfterLeg1 = ship.fuelKg - (leg1.fuelUsedKg ?? 0);
-	const distToColony = bodyDistanceKm(target, colony);
-	const leg2 = checkTransferKm(distToColony, {
-		...resolveShipPhysics(ship),
-		fuelKg: fuelAfterLeg1,
-	});
-	return leg2.feasible;
+	return canAffordSurveyRoundTrip(
+		ship,
+		hostBody ?? undefined,
+		target,
+		colonyFound ? colony : undefined,
+	);
 }
 
 /** Route a ship to its colony, set the given action, or handle already-at-colony. */
@@ -1041,7 +1024,7 @@ function tickActionTimer(ship: ShipEntry, simDt: number): boolean {
 }
 
 /** Evaluate the command tree for an idle ship, throttled to every 0.5 sim-days. */
-function tickIdleCommander(ship: ShipEntry, simDt: number): void {
+function tickIdleCommander(ship: ShipEntry): void {
 	const lastEval = _lastCommandEval.get(ship.data.name) ?? 0;
 	if (state.simTime.days - lastEval < 0.5) return;
 	_lastCommandEval.set(ship.data.name, state.simTime.days);
@@ -1060,8 +1043,6 @@ function tickIdleCommander(ship: ShipEntry, simDt: number): void {
 		const transferTarget = getMissionTransferTarget(ship);
 		if (transferTarget) {
 			handleMissionTransfer(ship, transferTarget);
-		} else {
-			tickMissionOrders(ship, simDt);
 		}
 		return;
 	}
@@ -1101,7 +1082,11 @@ function tickShip(ship: ShipEntry, simDt: number): void {
 	// Auto-evaluate command tree when idle and orbiting (kicks off autonomous behavior)
 	// Skip until positions have been computed (simTime > 0.1 ensures at least a few frames)
 	if (ship.shipState === "orbiting" && !ship.action.type && state.simTime.days > 0.1) {
-		tickIdleCommander(ship, simDt);
+		tickIdleCommander(ship);
+		// Cargo work accrues every frame, independently of commander decision cadence.
+		if (ship.shipState === "orbiting" && !ship.action.type) {
+			tickMissionOrders(ship, simDt);
+		}
 	}
 }
 
@@ -1276,13 +1261,10 @@ function runBackgroundTick(): void {
 	for (const entry of state.bodyMeshes) {
 		if (!isShipEntry(entry)) continue;
 		tickShip(entry, simDt);
-		if (entry.shipState === "transferring") {
-			const elapsed = state.simTime.days - entry.transferStartTime;
-			if (isTransferComplete(elapsed, entry.transferTimeDays)) {
-				completeTransferState(entry);
-			}
-		}
 	}
+	// Keep orbital state authoritative while hidden; no IPC or renderer loop is needed.
+	updatePositions(realDt, cachedCamDist);
+	updateAsteroids(realDt);
 }
 
 // Pause or background-tick when tab is hidden
@@ -1310,6 +1292,7 @@ document.addEventListener("visibilitychange", () => {
 
 function startLoop(): void {
 	if (loopRunning) return;
+	timer.reset();
 	loopRunning = true;
 	lastFrameTime = performance.now();
 	rafId = requestAnimationFrame(animate);

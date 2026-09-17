@@ -50,4 +50,4 @@ Example: "Nuclear Radioisotope Engines are first-gen TN drives — cheap, reliab
 - `tasks/research-tech-tree-reference.md` — Tech tree reference
 - `tasks/aurora4x_tech_tree.md` — Aurora tech tree data
 - `tasks/design-viewer-rework.md` — Current rework plan (needs tech data to complete)
-- `.claude/CLAUDE.md` Design Philosophy section — depth principles
+- `AGENTS.md` Design Philosophy section — depth principles

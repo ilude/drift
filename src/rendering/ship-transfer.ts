@@ -3,7 +3,7 @@ import { findAsteroidEntity, findBody, findByMesh, rebuildEntityMaps } from "../
 import { gameWarn, state } from "../core/state";
 import { commitTransferSim, completeTransferSim } from "../core/transfers";
 import { rngInt, seededRandom } from "../core/utils";
-import { orbitSpeed } from "../math/orbit";
+import { inclinedPosition } from "../math/orbit";
 import { ENGINE_TYPES } from "../math/ship-physics";
 import { computeTransferKnots, predictOrbitalPosition } from "../math/transfer";
 import type {
@@ -133,6 +133,65 @@ export function transferPosition(entry: ShipEntry, t: number): Vector3Like {
 
 const _targetWorldOut = { x: 0, y: 0, z: 0 };
 
+/** Update the ship's directional burn marker without drawing a planned route. */
+export function updateTransferCue(
+	entry: ShipEntry,
+	progress: number,
+	normalizedTime: number,
+): void {
+	const userData = entry.mesh.userData;
+	const marker = userData?.transferMarker as THREE.Mesh | undefined;
+	if (marker) {
+		const derivative = hermiteDerivative(
+			entry.p0x,
+			entry.p0y,
+			entry.p0z,
+			entry.t0x,
+			entry.t0y,
+			entry.t0z,
+			entry.p1x,
+			entry.p1y,
+			entry.p1z,
+			entry.t1x,
+			entry.t1y,
+			entry.t1z,
+			progress,
+		);
+		const direction = new THREE.Vector3(derivative.x, derivative.y, derivative.z);
+		const braking = normalizedTime >= 0.5;
+		if (direction.lengthSq() > 1e-12) {
+			if (braking) direction.negate();
+			marker.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
+		}
+		const material = marker.material as THREE.MeshBasicMaterial;
+		material.color.set(braking ? "#ff9f43" : "#66ddff");
+		marker.scale.setScalar(braking ? 1.15 : 1);
+		marker.visible = true;
+	}
+}
+
+/** Remove route and transfer-cue objects when a transfer leaves the active state. */
+export function clearTransferVisuals(entry: ShipEntry): void {
+	const userData = entry.mesh.userData;
+	if (!userData) return;
+	const route = userData.transferRoute as THREE.Line | undefined;
+	if (route) {
+		scene.remove(route);
+		route.geometry.dispose();
+		(route.material as THREE.Material).dispose();
+		delete userData.transferRoute;
+	}
+	const flipMarker = userData.transferFlipMarker as THREE.Mesh | undefined;
+	if (flipMarker) {
+		scene.remove(flipMarker);
+		flipMarker.geometry.dispose();
+		(flipMarker.material as THREE.Material).dispose();
+		delete userData.transferFlipMarker;
+	}
+	const marker = userData.transferMarker as THREE.Mesh | undefined;
+	if (marker) marker.visible = false;
+}
+
 /** Handle stationary bodies (stars), ships, or entities without orbital elements. */
 function predictStationaryOrLinearTarget(
 	targetEntry: BodyEntry,
@@ -162,6 +221,23 @@ export function predictTargetWorld(
 	targetEntry: BodyEntry,
 	daysFromNow: number,
 ): { x: number; y: number; z: number } {
+	const asteroidOrbit = targetEntry.asteroidOrbit;
+	if (asteroidOrbit) {
+		const angle = asteroidOrbit.angle + asteroidOrbit.speed * daysFromNow;
+		const p = inclinedPosition(
+			Math.cos(angle) * asteroidOrbit.radiusWorld,
+			Math.sin(angle) * asteroidOrbit.radiusWorld,
+			asteroidOrbit.cosNode,
+			asteroidOrbit.sinNode,
+			asteroidOrbit.cosInc,
+			asteroidOrbit.sinInc,
+		);
+		_targetWorldOut.x = p.x;
+		_targetWorldOut.y = p.y;
+		_targetWorldOut.z = p.z;
+		return _targetWorldOut;
+	}
+
 	const px = targetEntry.mesh.position.x;
 	const py = targetEntry.mesh.position.y ?? 0;
 	const pz = targetEntry.mesh.position.z;
@@ -495,6 +571,14 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 		missionOrderIndex: 0,
 	} as ShipEntry;
 
+	// Directional transfer marker: cyan while accelerating, amber while braking.
+	const markerGeom = new THREE.ConeGeometry(SHIP_SIZE * 0.45, SHIP_SIZE * 1.8, 6);
+	const markerMat = new THREE.MeshBasicMaterial({ color: "#66ddff" });
+	const transferMarker = new THREE.Mesh(markerGeom, markerMat);
+	transferMarker.visible = false;
+	mesh.add(transferMarker);
+	mesh.userData.transferMarker = transferMarker;
+
 	// Velocity tail -- always visible, short trail showing direction
 	const tailGeom = new THREE.BufferGeometry();
 	tailGeom.setAttribute("position", new THREE.BufferAttribute(entry.tailPositions, 3));
@@ -522,6 +606,7 @@ export function setOnTransferComplete(hook: (ship: ShipEntry) => void): void {
 
 /** State-only transfer completion for background simulation. Does not update mesh position. */
 export function completeTransferState(entry: ShipEntry): void {
+	clearTransferVisuals(entry);
 	completeTransferSim(entry);
 
 	entry.trail.count = 0;
@@ -573,6 +658,7 @@ function commitTransfer(
 	entry.t1z = knots.t1z;
 
 	commitTransferSim(entry, gameDays, targetName);
+	clearTransferVisuals(entry);
 
 	// Clear the trail for a fresh start
 	entry.trail.count = 0;
@@ -600,6 +686,15 @@ function showTransferStatus(msg: string): void {
  */
 export function asteroidProxy(asteroid: AsteroidInfo, beltEntry: AsteroidBeltEntry): BodyEntry {
 	const idx = asteroid.beltIndex ?? 0;
+	const orbit = {
+		angle: beltEntry.angles[idx],
+		radiusWorld: beltEntry.radii[idx],
+		speed: beltEntry.speeds[idx],
+		cosInc: beltEntry.cosInc[idx],
+		sinInc: beltEntry.sinInc[idx],
+		cosNode: beltEntry.cosNode[idx],
+		sinNode: beltEntry.sinNode[idx],
+	};
 	const pos = {
 		x: beltEntry.positions[idx * 3],
 		y: beltEntry.positions[idx * 3 + 1],
@@ -612,10 +707,13 @@ export function asteroidProxy(asteroid: AsteroidInfo, beltEntry: AsteroidBeltEnt
 			distance: asteroid.au,
 			type: "Asteroid",
 		},
-		speed: orbitSpeed(asteroid.period),
+		angle: orbit.angle,
+		speed: orbit.speed,
+		asteroidOrbit: orbit,
 		isMoon: false,
 		isShip: false,
 		isComet: false,
+		parentMesh: null,
 	} as unknown as BodyEntry;
 }
 
@@ -625,14 +723,16 @@ export function visualCommitTransfer(
 	targetEntry: BodyEntry,
 	gameDays: number,
 	targetName: string,
+	targetPosition?: Vector3Like,
 ): void {
-	const knots = computeHermiteKnots(
-		entry.mesh.position.x,
-		entry.mesh.position.y,
-		entry.mesh.position.z,
-		targetEntry,
-		gameDays,
-	);
+	const depart = {
+		x: entry.mesh.position.x,
+		y: entry.mesh.position.y,
+		z: entry.mesh.position.z,
+	};
+	const knots = targetPosition
+		? computeTransferKnots(depart, targetPosition)
+		: computeHermiteKnots(depart.x, depart.y, depart.z, targetEntry, gameDays);
 	commitTransfer(entry, knots, gameDays, targetName);
 }
 

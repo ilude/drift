@@ -8,6 +8,8 @@ import type { BodyEntry } from "../types";
 beforeAll(() => {
 	const ids = [
 		"body-list",
+		"body-filter-active",
+		"body-filter-surveyed",
 		"fps-display",
 		"time-display",
 		"zoom-display",
@@ -95,7 +97,7 @@ vi.mock("../rendering/rendering", () => ({
 
 import { state } from "../core/state";
 import { selectBody } from "../ui/selection";
-import { hashString } from "../ui/ui";
+import { buildBodyList, hashString, setBodyListFilter } from "../ui/ui";
 
 describe("ship info panel", () => {
 	it("shows engine, fuel, and delta-v elements for ships", () => {
@@ -215,6 +217,67 @@ describe("ship info panel", () => {
 		expect(document.getElementById("info-ship-fuel")?.classList.contains("hidden")).toBe(false);
 		expect(document.getElementById("ship-engine-value")?.textContent).toBe("Nuclear Thermal Engine");
 		expect(document.getElementById("ship-fuel-value")?.textContent).toContain("50.00t");
+	});
+});
+
+describe("system body filter", () => {
+	function body(name: string, type: "Planet" | "Moon", surveyLevel: number): BodyEntry {
+		return {
+			data: { name, type, color: "#fff", moons: [] },
+			isMoon: type === "Moon",
+			isShip: false,
+			isComet: false,
+			moons: [],
+			survey: { surveyLevel, deposits: [] },
+		} as unknown as BodyEntry;
+	}
+
+	it("filters surveyed bodies, keeps matching moons with dimmed parent, and updates counts", () => {
+		const parent = body("Unsurveyed Planet", "Planet", 0);
+		const moon = body("Surveyed Moon", "Moon", 1);
+		parent.moons = [moon];
+		state.bodyMeshes = [parent];
+
+		setBodyListFilter(true);
+
+		const list = document.getElementById("body-list") as HTMLElement;
+		expect(list.textContent).toContain("Unsurveyed Planet");
+		expect(list.textContent).toContain("Surveyed Moon");
+		expect(list.querySelector(".body-list-context")).not.toBeNull();
+		expect(list.querySelector(".body-list-item.moon")).not.toBeNull();
+		expect(
+			list.querySelector(".body-list-item.moon .body-list-name")?.classList.contains("surveyed"),
+		).toBe(true);
+		expect(list.querySelector(".body-group-count")?.textContent).toBe("(1)");
+	});
+
+	it("supports live survey updates and restores the original All list", () => {
+		const planet = body("Pending Planet", "Planet", 0);
+		state.bodyMeshes = [planet];
+		setBodyListFilter(true);
+		expect(document.querySelector(".body-list-empty")?.textContent).toBe("No surveyed bodies");
+
+		(planet as BodyEntry & { survey: { surveyLevel: number } }).survey.surveyLevel = 1;
+		buildBodyList();
+		const list = document.getElementById("body-list") as HTMLElement;
+		expect(list.textContent).toContain("Pending Planet");
+		expect(list.querySelector(".body-list-name")?.classList.contains("surveyed")).toBe(true);
+
+		setBodyListFilter(false);
+		expect(document.getElementById("body-list")?.textContent).toContain("Pending Planet");
+		expect(document.getElementById("body-filter-active")?.classList.contains("hidden")).toBe(true);
+	});
+
+	it("expands surveyed moons when their parent is also surveyed", () => {
+		const parent = body("Surveyed Planet", "Planet", 1);
+		parent.moons = [body("Surveyed Moon", "Moon", 1)];
+		state.bodyMeshes = [parent];
+
+		setBodyListFilter(true);
+
+		const moonList = document.querySelector(".moon-sublist") as HTMLElement;
+		expect(moonList.style.display).toBe("");
+		expect(moonList.querySelector(".body-list-name")?.classList.contains("surveyed")).toBe(true);
 	});
 });
 

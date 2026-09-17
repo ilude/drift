@@ -66,8 +66,12 @@
         <span class="header-sep">|</span>
         <span class="header-clickable" id="btn-save">Save</span>
         <span style="flex:1"></span>
-        <button type="button" class="header-btn" id="btn-pause">||</button>
-        <button type="button" class="header-btn" id="btn-advance">>></button>
+        <button type="button" class="header-btn" id="btn-slower" title="Decrease simulation speed">&lt;</button>
+        <button type="button" class="header-btn" id="btn-pause" title="Pause or resume simulation">||</button>
+        <button type="button" class="header-btn" id="btn-advance" title="Increase simulation speed">&gt;</button>
+        <button type="button" class="header-btn time-preset" data-speed-index="5" title="1 game hour per real second">1h</button>
+        <button type="button" class="header-btn time-preset" data-speed-index="8" title="1 game day per real second">1d</button>
+        <button type="button" class="header-btn time-preset" data-speed-index="10" title="30 game days per real second">30d</button>
         <button type="button" class="header-btn" id="btn-bg-sim" title="Keep simulation running when tab is hidden">Bg Sim</button>
         <span class="header-clickable" id="speed-selector-btn">1 Day ▾</span>
         <span id="notif-badge" class="header-btn" style="display:none; color:#cc8844;">0</span>
@@ -145,8 +149,12 @@
                 <span class="info-label">Action</span>
                 <span id="info-action-value"></span>
             </div>
+            <div id="info-transfer-phase-row" class="info-row hidden">
+                <span class="info-label">Flight Phase</span>
+                <span id="info-transfer-phase-value"></span>
+            </div>
             <div id="info-duration-row" class="info-row hidden">
-                <span class="info-label">Duration</span>
+                <span class="info-label">ETA</span>
                 <span id="info-duration-value"></span>
             </div>
             <div id="info-resources-section" class="hidden">
@@ -196,7 +204,17 @@
     </div>
 
     <div id="body-list-panel" class="panel">
-        <div class="panel-header">System Bodies</div>
+        <div class="panel-header">
+            <span>System Bodies</span>
+            <button type="button" class="body-filter-btn" id="body-filter-btn">Filter ▾</button>
+        </div>
+        <div id="body-filter-active" class="body-filter-active hidden">
+            <span>Surveyed only</span>
+            <button type="button" id="body-filter-clear" title="Clear filter">[X]</button>
+        </div>
+        <div id="body-filter-dropdown" class="body-filter-dropdown panel hidden">
+            <label class="body-filter-option"><input type="checkbox" id="body-filter-surveyed"> Surveyed only</label>
+        </div>
         <div id="body-list"></div>
     </div>
 

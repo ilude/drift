@@ -12,6 +12,45 @@ import {
 } from "./orbit";
 import { AU_TO_KM } from "./ship-physics";
 
+/** A physical position expressed in astronomical units. */
+export interface PhysicalPositionAU {
+	xAU: number;
+	yAU: number;
+	zAU: number;
+}
+
+/**
+ * Convert spherical coordinates to a physical Cartesian position in AU.
+ * Longitude rotates in the x/z plane; latitude is measured from that plane.
+ */
+export function physicalPositionAU(
+	radiusAU: number,
+	longitudeRad: number,
+	latitudeRad: number = 0,
+): PhysicalPositionAU {
+	const cosLatitude = Math.cos(latitudeRad);
+	return {
+		xAU: radiusAU * cosLatitude * Math.cos(longitudeRad),
+		yAU: radiusAU * Math.sin(latitudeRad),
+		zAU: radiusAU * cosLatitude * Math.sin(longitudeRad),
+	};
+}
+
+/** Compute the Euclidean distance between two physical AU positions in km. */
+export function physicalDistanceKm(a: PhysicalPositionAU, b: PhysicalPositionAU): number {
+	return Math.hypot(a.xAU - b.xAU, a.yAU - b.yAU, a.zAU - b.zAU) * AU_TO_KM;
+}
+
+/**
+ * Progress for a bounded accelerate-then-brake transfer profile.
+ * A non-positive duration is immediately complete at non-negative elapsed time.
+ */
+export function accelerateBrakeProgress(elapsedDays: number, totalDays: number): number {
+	if (totalDays <= 0) return elapsedDays >= 0 ? 1 : 0;
+	const u = Math.min(1, Math.max(0, elapsedDays / totalDays));
+	return u <= 0.5 ? 2 * u * u : 1 - 2 * (1 - u) ** 2;
+}
+
 // --- Orbital position prediction ---
 
 /** Parameters for predicting an orbital body's future position in world space. */

@@ -83,6 +83,7 @@ function attachZoomHandler(canvas: HTMLCanvasElement): void {
 			zoomOffset.subVectors(camera.position, controls.target);
 			zoomOffset.multiplyScalar(1 - factor);
 			camera.position.copy(controls.target).add(zoomOffset);
+			window.dispatchEvent(new Event("wake-render"));
 		},
 		{ passive: false },
 	);

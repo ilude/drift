@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { DAYS_PER_YEAR, scaleDist } from "../math/orbit";
 import {
+	accelerateBrakeProgress,
 	captureBlendPosition,
 	checkTransferArrival,
 	computeMu,
@@ -11,12 +12,65 @@ import {
 	gameTransferSpeed,
 	hohmannTransfer,
 	isTransferComplete,
+	physicalDistanceKm,
+	physicalPositionAU,
 	predictOrbitalPosition,
 	shouldRespline,
 	transferSpeed,
 	transferStartAngle,
 } from "../math/transfer";
 import type { BodyData } from "../types";
+
+describe("physicalPositionAU", () => {
+	it("converts longitude and latitude spherical coordinates", () => {
+		const position = physicalPositionAU(2, Math.PI / 2, Math.PI / 6);
+		expect(position.xAU).toBeCloseTo(0, 10);
+		expect(position.yAU).toBeCloseTo(1, 10);
+		expect(position.zAU).toBeCloseTo(Math.sqrt(3), 10);
+	});
+
+	it("preserves radius independently of inclination", () => {
+		const position = physicalPositionAU(3.5, 1.2, -0.8);
+		expect(Math.hypot(position.xAU, position.yAU, position.zAU)).toBeCloseTo(3.5, 10);
+	});
+});
+
+describe("physicalDistanceKm", () => {
+	it("uses the Euclidean physical AU distance", () => {
+		const a = physicalPositionAU(1, 0);
+		const b = physicalPositionAU(2, 0);
+		expect(physicalDistanceKm(a, b)).toBeCloseTo(149_597_870.7, 3);
+	});
+
+	it("accounts for inclined positions", () => {
+		const a = physicalPositionAU(1, 0, 0);
+		const b = physicalPositionAU(1, 0, Math.PI / 2);
+		expect(physicalDistanceKm(a, b)).toBeCloseTo(Math.SQRT2 * 149_597_870.7, 3);
+	});
+});
+
+describe("accelerateBrakeProgress", () => {
+	it("clamps progress before departure and after arrival", () => {
+		expect(accelerateBrakeProgress(-1, 10)).toBe(0);
+		expect(accelerateBrakeProgress(20, 10)).toBe(1);
+	});
+
+	it("has continuous value and derivative at the midpoint", () => {
+		const epsilon = 1e-6;
+		const midpoint = accelerateBrakeProgress(0.5, 1);
+		const left = accelerateBrakeProgress(0.5 - epsilon, 1);
+		const right = accelerateBrakeProgress(0.5 + epsilon, 1);
+		expect(midpoint).toBeCloseTo(0.5, 10);
+		expect((midpoint - left) / epsilon).toBeCloseTo(2, 4);
+		expect((right - midpoint) / epsilon).toBeCloseTo(2, 4);
+	});
+
+	it("arrives immediately for a non-positive duration at non-negative elapsed time", () => {
+		expect(accelerateBrakeProgress(0, 0)).toBe(1);
+		expect(accelerateBrakeProgress(1, -1)).toBe(1);
+		expect(accelerateBrakeProgress(-1, 0)).toBe(0);
+	});
+});
 
 describe("hohmannTransfer", () => {
 	it("computes correct semi-major axis", () => {
@@ -200,6 +254,19 @@ describe("captureBlendPosition", () => {
 		const result = captureBlendPosition(shipAbove, targetBelow, 2, 1.0);
 		// At t=1, blend=1, y = 5 + 1 * (-5 - 5) = -5
 		expect(result.y).toBeCloseTo(-5, 3);
+	});
+
+	it("captures a moving endpoint continuously instead of snapping back at completion", () => {
+		// The fixed intercept no longer coincides with the moving planet at
+		// arrival. The rendered ship must approach the planet's current station
+		// orbit before completion so state-only completion cannot visibly jump it away.
+		const intercept = { x: 10, y: 0, z: 0 };
+		const targetAtArrival = { x: 4, y: 0, z: 0 };
+		const beforeCompletion = captureBlendPosition(intercept, targetAtArrival, 2, 0.99);
+		const atCompletion = captureBlendPosition(intercept, targetAtArrival, 2, 1);
+		expect(beforeCompletion.x).toBeGreaterThan(atCompletion.x);
+		expect(atCompletion.x).toBeCloseTo(6, 3);
+		expect(Math.hypot(atCompletion.x - targetAtArrival.x, atCompletion.z)).toBeCloseTo(2, 3);
 	});
 });
 

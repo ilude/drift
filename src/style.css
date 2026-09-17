@@ -786,6 +786,69 @@ body {
 	font-size: 9px;
 }
 
+.body-filter-btn {
+	background: none;
+	border: 1px solid #2a3a2a;
+	color: #88cc88;
+	font: inherit;
+	font-size: 10px;
+	padding: 1px 4px;
+	cursor: pointer;
+}
+
+.body-filter-active {
+	display: flex;
+	justify-content: space-between;
+	align-items: center;
+	padding: 3px 8px;
+	color: #aaddaa;
+	font-size: 10px;
+	border-bottom: 1px solid #1a2a24;
+}
+
+.body-filter-active.hidden {
+	display: none;
+}
+
+.body-filter-active button {
+	background: none;
+	border: 0;
+	color: #6a9a6a;
+	cursor: pointer;
+	font: inherit;
+}
+
+.body-filter-dropdown {
+	position: absolute;
+	top: 27px;
+	right: 4px;
+	width: 150px;
+	padding: 6px 8px;
+	z-index: 2;
+}
+
+.body-filter-option {
+	color: #88cc88;
+	font-size: 11px;
+	cursor: pointer;
+}
+
+.body-filter-option input {
+	accent-color: #88cc88;
+	color-scheme: dark;
+}
+
+.body-list-context {
+	opacity: 0.55;
+}
+
+.body-list-empty {
+	padding: 10px 8px;
+	color: #6a7a6a;
+	font-size: 10px;
+	font-style: italic;
+}
+
 .body-list-item {
 	padding: 3px 8px 3px 16px;
 	cursor: pointer;

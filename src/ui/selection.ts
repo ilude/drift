@@ -47,6 +47,15 @@ function formatOrbitingAction(action: import("../types").ShipAction): string {
 }
 
 /** Format a ship's current action as display text. Single source of truth for action display. */
+export function transferPhase(entry: import("../types").ShipEntry): "ACCEL" | "FLIP" | "BRAKE" {
+	if (entry.transferTimeDays <= 0) return "BRAKE";
+	const elapsed = state.simTime.days - entry.transferStartTime;
+	const fraction = Math.max(0, Math.min(1, elapsed / entry.transferTimeDays));
+	if (fraction < 0.48) return "ACCEL";
+	if (fraction <= 0.52) return "FLIP";
+	return "BRAKE";
+}
+
 export function formatShipAction(entry: import("../types").ShipEntry): string {
 	if (entry.shipState === "transferring") {
 		return `In transit to ${entry.transferTarget}`;
@@ -321,6 +330,7 @@ const SHIP_ROW_IDS = [
 	"info-keel-row",
 	"info-supplies-row",
 	"info-action-row",
+	"info-transfer-phase-row",
 	"info-duration-row",
 ];
 
@@ -437,6 +447,12 @@ function showShipPanel(entry: ShipEntry): void {
 
 	const actionValueEl = document.getElementById("info-action-value");
 	if (actionValueEl) actionValueEl.textContent = formatShipAction(entry);
+	const phaseRow = document.getElementById("info-transfer-phase-row");
+	const phaseValue = document.getElementById("info-transfer-phase-value");
+	if (phaseRow && phaseValue) {
+		phaseRow.classList.toggle("hidden", entry.shipState !== "transferring");
+		phaseValue.textContent = entry.shipState === "transferring" ? transferPhase(entry) : "";
+	}
 
 	const durationValueEl = document.getElementById("info-duration-value");
 	if (durationValueEl) durationValueEl.textContent = formatShipDuration(entry);
@@ -514,14 +530,16 @@ function updateResourcePanel(entry: BodyEntry): void {
 
 	resourcesList.innerHTML = "";
 
-	const visibleDeposits = entry.survey.deposits.slice().sort((a, b) => b.quantity - a.quantity);
+	const visibleDeposits = entry.survey.deposits
+		.filter((deposit) => deposit.minSurveyLevel <= entry.survey.surveyLevel)
+		.sort((a, b) => b.quantity - a.quantity);
 
 	for (const deposit of visibleDeposits) {
 		const row = buildDepositRow(deposit);
 		if (row) resourcesList.appendChild(row);
 	}
 
-	const miningValue = classifyMiningValue(entry.survey.deposits, 3);
+	const miningValue = classifyMiningValue(entry.survey.deposits, entry.survey.surveyLevel);
 	const scoreRow = document.createElement("div");
 	scoreRow.style.cssText =
 		"padding:4px 0 2px;font-size:11px;border-top:1px solid #333;margin-top:2px;";
@@ -623,6 +641,12 @@ function updateShipStatus(entry: ShipEntry): void {
 
 	const actionEl = document.getElementById("info-action-value");
 	if (actionEl) actionEl.textContent = formatShipAction(entry);
+	const phaseRow = document.getElementById("info-transfer-phase-row");
+	const phaseValue = document.getElementById("info-transfer-phase-value");
+	if (phaseRow && phaseValue) {
+		phaseRow.classList.toggle("hidden", entry.shipState !== "transferring");
+		phaseValue.textContent = entry.shipState === "transferring" ? transferPhase(entry) : "";
+	}
 
 	const durationEl = document.getElementById("info-duration-value");
 	if (durationEl) durationEl.textContent = formatShipDuration(entry);

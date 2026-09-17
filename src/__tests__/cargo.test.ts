@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	advanceMissionTransferStep,
 	getCargoCapacityKg,
@@ -7,7 +7,7 @@ import {
 	hasMissionOrders,
 	tickMissionOrders,
 } from "../core/cargo";
-import { state } from "../core/state";
+import { loadSavedState, restoreShipState, saveState, state } from "../core/state";
 import type { ColonyState, MissionStep, ShipDesign, ShipEntry } from "../types";
 
 function mockShip(overrides: Partial<ShipEntry> = {}): ShipEntry {
@@ -165,6 +165,22 @@ describe("load-cargo step", () => {
 		expect(colony.stockpile.flatPacked["flat-mine"]).toBe(8);
 	});
 
+	it("preserves fractional kg across many small load ticks", () => {
+		const colony = mockColony("Earth", {
+			stockpile: { fuelKg: 0, supplies: 0, resources: {}, flatPacked: { "flat-mine": 10 } },
+		});
+		state.colonies.set("Earth", colony);
+		const ship = mockShip({
+			missionOrders: [step("load-cargo", { itemId: "flat-mine" })],
+			missionOrderIndex: 0,
+		});
+
+		for (let i = 0; i < 10; i++) tickMissionOrders(ship, 0.1);
+
+		expect(ship.cargoHold["flat-mine"]).toBe(2);
+		expect(colony.stockpile.flatPacked["flat-mine"]).toBe(8);
+	});
+
 	it("does not exceed cargo capacity", () => {
 		state.shipDesigns.set("test-design", { id: "test-design", cargoCapacityKg: 500 } as ShipDesign);
 		const colony = mockColony("Earth", {
@@ -265,6 +281,60 @@ describe("unload-cargo step", () => {
 		// 1000 units transferred at rate
 		expect(ship.cargoHold.iron).toBe(2000);
 		expect(colony.stockpile.resources.iron).toBe(1000);
+	});
+
+	it("preserves fractional kg across many small unload ticks", () => {
+		const colony = mockColony("Earth", {
+			stockpile: { fuelKg: 0, supplies: 0, resources: {}, flatPacked: {} },
+		});
+		state.colonies.set("Earth", colony);
+		const ship = mockShip({
+			cargoHold: { "flat-mine": 10 },
+			missionOrders: [step("unload-cargo", { itemId: "flat-mine" })],
+			missionOrderIndex: 0,
+		});
+
+		for (let i = 0; i < 10; i++) tickMissionOrders(ship, 0.1);
+
+		expect(ship.cargoHold["flat-mine"]).toBe(8);
+		expect(colony.stockpile.flatPacked["flat-mine"]).toBe(2);
+	});
+
+	it("unloads exactly a requested quantity over multiple ticks", () => {
+		const colony = mockColony("Earth", {
+			stockpile: { fuelKg: 0, supplies: 0, resources: {}, flatPacked: {} },
+		});
+		state.colonies.set("Earth", colony);
+		const ship = mockShip({
+			cargoHold: { "flat-mine": 10 },
+			missionOrders: [step("unload-cargo", { itemId: "flat-mine", quantity: 3 })],
+			missionOrderIndex: 0,
+		});
+
+		for (let i = 0; i < 6; i++) tickMissionOrders(ship, 0.25);
+
+		expect(ship.cargoHold["flat-mine"]).toBe(7);
+		expect(colony.stockpile.flatPacked["flat-mine"]).toBe(3);
+		expect(ship.missionOrderIndex).toBe(1);
+	});
+
+	it("resets transfer progress when a repeat starts", () => {
+		const colony = mockColony("Earth", {
+			stockpile: { fuelKg: 0, supplies: 0, resources: {}, flatPacked: { "flat-mine": 10 } },
+		});
+		state.colonies.set("Earth", colony);
+		const ship = mockShip({
+			missionOrders: [step("load-cargo", { itemId: "flat-mine", quantity: 1 }), step("repeat")],
+			missionOrderIndex: 0,
+		});
+
+		tickMissionOrders(ship, 0.5);
+		expect(ship.cargoHold["flat-mine"]).toBe(1);
+		expect(ship.missionOrderIndex).toBe(1);
+		tickMissionOrders(ship, 1);
+		expect(ship.missionOrderIndex).toBe(0);
+		tickMissionOrders(ship, 0.1);
+		expect(ship.cargoHold["flat-mine"]).toBe(1);
 	});
 
 	it("removes item from hold when fully unloaded", () => {
@@ -611,6 +681,62 @@ describe("edge cases", () => {
 		tickMissionOrders(ship, 0.5);
 
 		expect(ship.cargoHold.iron).toBe(500);
+	});
+});
+
+describe("cargo progress preservation", () => {
+	beforeEach(() => {
+		const store = new Map<string, string>();
+		vi.stubGlobal("localStorage", {
+			getItem: (key: string) => store.get(key) ?? null,
+			setItem: (key: string, value: string) => store.set(key, value),
+			removeItem: (key: string) => store.delete(key),
+		});
+	});
+	afterEach(() => vi.unstubAllGlobals());
+
+	it("round-trips partial unload quantity and fractional work through save/restore", () => {
+		state.shipDesigns.clear();
+		state.colonies.clear();
+		const colony = mockColony("Earth");
+		state.colonies.set("Earth", colony);
+		const ship = mockShip({
+			cargoHold: { iron: 5000 },
+			missionOrders: [step("unload-cargo", { itemId: "iron", quantity: 2000 })],
+		});
+		state.bodyMeshes = [ship];
+		tickMissionOrders(ship, 0.5005);
+		saveState();
+		const saved = loadSavedState();
+		expect(saved).not.toBeNull();
+		ship.missionOrders = [];
+		restoreShipState(saved);
+		expect(ship.missionOrders[0].cargoTransferRemainderKg).toBeCloseTo(0.5);
+		expect(ship.missionOrders[0].cargoUnloadProgress).toBe(500);
+		tickMissionOrders(ship, 1.4995);
+		expect(ship.cargoHold.iron).toBe(3000);
+		expect(colony.stockpile.resources.iron).toBe(2000);
+		expect(ship.missionOrderIndex).toBe(1);
+		localStorage.removeItem("solar-sim-state");
+	});
+
+	it.each([
+		"load-cargo",
+		"unload-cargo",
+	] as const)("does not change %s progress during a nonpositive tick", (type) => {
+		state.colonies.set("Earth", mockColony("Earth"));
+		const order = step(type, {
+			itemId: "iron",
+			cargoTransferRemainderKg: 0.5,
+			cargoUnloadProgress: 100,
+		});
+		const ship = mockShip({ cargoHold: { iron: 1000 }, missionOrders: [order] });
+		tickMissionOrders(ship, -1);
+		tickMissionOrders(ship, 0);
+		expect(order.cargoTransferRemainderKg).toBe(0.5);
+		expect(order.cargoUnloadProgress).toBe(100);
+		expect(ship.cargoHold.iron).toBe(1000);
+		expect(ship.missionOrderIndex).toBe(0);
 	});
 });
 

@@ -57,7 +57,19 @@ function setColonyStock(colony: ColonyState, itemId: string, value: number): voi
 	}
 }
 
+function availableTransferKg(step: MissionStep, simDt: number): number {
+	return (step.cargoTransferRemainderKg ?? 0) + CARGO_TRANSFER_RATE_KG_PER_DAY * simDt;
+}
+
+function resetTransferProgress(ship: ShipEntry): void {
+	const step = ship.missionOrders[ship.missionOrderIndex];
+	if (!step) return;
+	step.cargoTransferRemainderKg = 0;
+	step.cargoUnloadProgress = 0;
+}
+
 function advanceStep(ship: ShipEntry): void {
+	resetTransferProgress(ship);
 	ship.missionOrderIndex++;
 	if (ship.missionOrderIndex >= ship.missionOrders.length) {
 		// Past the end with no repeat — stay at end (idle)
@@ -67,7 +79,7 @@ function advanceStep(ship: ShipEntry): void {
 
 /** Execute a load-cargo step: transfer items from colony to ship at a rate per day. */
 function tickLoadCargo(ship: ShipEntry, step: MissionStep, simDt: number): void {
-	if (ship.shipState !== "orbiting") return;
+	if (ship.shipState !== "orbiting" || simDt <= 0) return;
 	const colony = getColonyAtShip(ship);
 	if (!colony) return;
 
@@ -78,8 +90,8 @@ function tickLoadCargo(ship: ShipEntry, step: MissionStep, simDt: number): void 
 	}
 
 	const weightPerUnit = itemWeightKg(itemId);
-	const maxUnitsByRate = Math.floor((CARGO_TRANSFER_RATE_KG_PER_DAY * simDt) / weightPerUnit);
-	if (maxUnitsByRate <= 0) return;
+	const transferBudgetKg = availableTransferKg(step, simDt);
+	const maxUnitsByRate = Math.floor(transferBudgetKg / weightPerUnit);
 
 	const colonyAvailable = getColonyStock(colony, itemId);
 	const capacityUnits = remainingCapacityUnits(ship, itemId);
@@ -89,6 +101,7 @@ function tickLoadCargo(ship: ShipEntry, step: MissionStep, simDt: number): void 
 			: colonyAvailable;
 
 	const transferUnits = Math.min(maxUnitsByRate, colonyAvailable, capacityUnits, wantedUnits);
+	step.cargoTransferRemainderKg = transferBudgetKg - transferUnits * weightPerUnit;
 
 	if (transferUnits > 0) {
 		ship.cargoHold[itemId] = (ship.cargoHold[itemId] ?? 0) + transferUnits;
@@ -105,7 +118,7 @@ function tickLoadCargo(ship: ShipEntry, step: MissionStep, simDt: number): void 
 
 /** Execute an unload-cargo step: transfer items from ship to colony at a rate per day. */
 function tickUnloadCargo(ship: ShipEntry, step: MissionStep, simDt: number): void {
-	if (ship.shipState !== "orbiting") return;
+	if (ship.shipState !== "orbiting" || simDt <= 0) return;
 	const colony = getColonyAtShip(ship);
 	if (!colony) return;
 
@@ -116,26 +129,29 @@ function tickUnloadCargo(ship: ShipEntry, step: MissionStep, simDt: number): voi
 	}
 
 	const weightPerUnit = itemWeightKg(itemId);
-	const maxUnitsByRate = Math.floor((CARGO_TRANSFER_RATE_KG_PER_DAY * simDt) / weightPerUnit);
-	if (maxUnitsByRate <= 0) return;
+	const transferBudgetKg = availableTransferKg(step, simDt);
+	const maxUnitsByRate = Math.floor(transferBudgetKg / weightPerUnit);
 
 	const shipAvailable = ship.cargoHold[itemId] ?? 0;
+	const unloadProgress = step.cargoUnloadProgress ?? 0;
+	const quantity = step.quantity ?? 0;
 	const wantedUnits =
-		step.quantity != null && step.quantity > 0
-			? Math.min(step.quantity, shipAvailable)
-			: shipAvailable;
+		quantity > 0 ? Math.min(Math.max(0, quantity - unloadProgress), shipAvailable) : shipAvailable;
 
 	const transferUnits = Math.min(maxUnitsByRate, wantedUnits);
+	step.cargoTransferRemainderKg = transferBudgetKg - transferUnits * weightPerUnit;
 
 	if (transferUnits > 0) {
 		ship.cargoHold[itemId] = shipAvailable - transferUnits;
 		if (ship.cargoHold[itemId] <= 0) delete ship.cargoHold[itemId];
 		setColonyStock(colony, itemId, getColonyStock(colony, itemId) + transferUnits);
+		step.cargoUnloadProgress = unloadProgress + transferUnits;
 	}
 
 	// Advance when ship has no more of this item or desired quantity transferred
 	const remaining = ship.cargoHold[itemId] ?? 0;
-	if (remaining <= 0 || wantedUnits - transferUnits <= 0) advanceStep(ship);
+	const quantityDone = quantity > 0 && unloadProgress + transferUnits >= quantity;
+	if (remaining <= 0 || quantityDone) advanceStep(ship);
 }
 
 /**
@@ -187,6 +203,7 @@ export function tickMissionOrders(ship: ShipEntry, simDt: number): void {
 			if (step.target === ship.hostPlanetName) advanceStep(ship);
 			break;
 		case "repeat":
+			resetTransferProgress(ship);
 			ship.missionOrderIndex = 0;
 			break;
 	}

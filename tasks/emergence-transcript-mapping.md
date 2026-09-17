@@ -22,12 +22,12 @@ This is aligned with Drift's stated design philosophy: maximize depth relative t
 This transcript belongs in the research/reference layer, not in accepted architecture decisions.
 
 - `AGENTS.md` defines source-of-truth ordering and treats most `tasks/` docs as reference unless promoted.
-- `.claude/CLAUDE.md` already codifies depth-vs-complexity and interaction-first principles.
+- `AGENTS.md` already codifies depth-vs-complexity and interaction-first principles.
 - `tasks/research-game-depth-theory.md` captures strategic depth concepts (viable strategies, dominant strategy avoidance, risk-reward).
 - `tasks/design-theory-reference.md` captures formal emergence/systemic design theory.
 - `tasks/emergent-systems-research.md` captures concrete case studies and anti-patterns.
 
-Practical interpretation: use this transcript to refine design vocabulary and evaluation criteria, then promote only accepted constraints into `tasks/decisions.md` or `.claude/CLAUDE.md`.
+Practical interpretation: use this transcript to refine design vocabulary and evaluation criteria, then promote only accepted constraints into `tasks/decisions.md` or `AGENTS.md`.
 
 ---
 

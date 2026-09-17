@@ -1,7 +1,6 @@
 import type * as THREE from "three";
 import { findAsteroidEntity, findBody } from "../core/entities";
 import { gameLog, state } from "../core/state";
-import { adjustTransferBudget } from "../core/transfers";
 import {
 	inclinedPosition,
 	keplerRadius,
@@ -11,10 +10,9 @@ import {
 	scaleDist,
 } from "../math/orbit";
 import {
+	accelerateBrakeProgress,
 	captureBlendPosition,
-	checkTransferArrival,
-	computeResplineKnots,
-	shouldRespline as shouldResplineCheck,
+	isTransferComplete,
 } from "../math/transfer";
 import { moonOrbitScale } from "../math/visual";
 import type { CategoryKey, PlanetEntry, ShipEntry } from "../types";
@@ -24,11 +22,11 @@ import { camera, ZOOM_BASE } from "./scene";
 import {
 	asteroidProxy,
 	completeTransfer,
-	hermiteDerivative,
 	SHIP_LOCAL_ORBIT,
 	stationKeepingOffset,
 	stationKeepingPosition,
 	transferPosition,
+	updateTransferCue,
 } from "./ship-transfer";
 
 const TWO_PI = Math.PI * 2;
@@ -120,90 +118,6 @@ function updateOrbitingShip(entry: ShipEntry, simDt: number): void {
 	}
 }
 
-/** Re-spline the active transfer when the arrival endpoint has drifted. */
-function maybeResplineTransfer(
-	entry: ShipEntry,
-	tgt: NonNullable<ReturnType<typeof resolveTarget>>,
-	tEased: number,
-	elapsed: number,
-): void {
-	const t = Math.min(elapsed / entry.transferTimeDays, 1);
-	if (t >= 0.8) {
-		// In capture-blend zone — just track target position lightly, skip expensive respline check.
-		const tgtY = tgt.mesh.position.y ?? 0;
-		entry.p1x = tgt.mesh.position.x;
-		entry.p1y = tgtY;
-		entry.p1z = tgt.mesh.position.z;
-		return;
-	}
-
-	const approachAngle = Math.atan2(
-		entry.mesh.position.z - tgt.mesh.position.z,
-		entry.mesh.position.x - tgt.mesh.position.x,
-	);
-	const newP1 = stationKeepingPosition(tgt, approachAngle);
-	const newP1x = newP1.x;
-	const newP1y = tgt.mesh.position.y ?? 0;
-	const newP1z = newP1.z;
-
-	const endpointDeltaSq =
-		(newP1x - entry.p1x) ** 2 + (newP1y - entry.p1y) ** 2 + (newP1z - entry.p1z) ** 2;
-	const remainingDistSq =
-		(newP1x - entry.mesh.position.x) ** 2 +
-		(newP1y - entry.mesh.position.y) ** 2 +
-		(newP1z - entry.mesh.position.z) ** 2;
-
-	if (shouldResplineCheck(endpointDeltaSq, remainingDistSq)) {
-		gameLog(
-			`[re-spline] ${entry.data.name}: deltaSq=${endpointDeltaSq.toFixed(3)} t=${t.toFixed(4)} remaining=${(entry.transferTimeDays - elapsed).toFixed(1)}d fuel=${entry.fuelKg.toFixed(0)}kg fuelBudget=${entry.transferFuelTotal.toFixed(0)}kg`,
-		);
-		const curPos = transferPosition(entry, tEased);
-		const curDeriv = hermiteDerivative(
-			entry.p0x,
-			entry.p0y,
-			entry.p0z,
-			entry.t0x,
-			entry.t0y,
-			entry.t0z,
-			entry.p1x,
-			entry.p1y,
-			entry.p1z,
-			entry.t1x,
-			entry.t1y,
-			entry.t1z,
-			tEased,
-		);
-		const remainingDays = Math.max(entry.transferTimeDays - elapsed, 0.01);
-		const newTarget = { x: newP1x, y: newP1y, z: newP1z };
-		const knots = computeResplineKnots(
-			curPos,
-			curDeriv,
-			newTarget,
-			remainingDays,
-			entry.transferTimeDays,
-		);
-
-		entry.p0x = knots.p0x;
-		entry.p0y = knots.p0y;
-		entry.p0z = knots.p0z;
-		entry.t0x = knots.t0x;
-		entry.t0y = knots.t0y;
-		entry.t0z = knots.t0z;
-		entry.p1x = knots.p1x;
-		entry.p1y = knots.p1y;
-		entry.p1z = knots.p1z;
-		entry.t1x = knots.t1x;
-		entry.t1y = knots.t1y;
-		entry.t1z = knots.t1z;
-		adjustTransferBudget(entry, remainingDays);
-	} else {
-		// Light endpoint update: just track the target position
-		entry.p1x = newP1x;
-		entry.p1y = newP1y;
-		entry.p1z = newP1z;
-	}
-}
-
 /** Inject sub-step trail points for high-warp transfers to avoid gaps.
  * Returns true if any points were injected; caller must apply fade + flush. */
 function injectSubstepTrail(entry: ShipEntry, simDt: number, tNow: number): boolean {
@@ -217,7 +131,7 @@ function injectSubstepTrail(entry: ShipEntry, simDt: number, tNow: number): bool
 	const nSteps = Math.ceil(tStep * 30);
 	for (let s = 1; s <= nSteps; s++) {
 		const tInterp = tPrev + (tNow - tPrev) * (s / nSteps);
-		const tInterpEased = tInterp * tInterp * (3 - 2 * tInterp);
+		const tInterpEased = accelerateBrakeProgress(tInterp, 1);
 		const ip = transferPosition(entry, tInterpEased);
 		const h3 = tr.head * 3;
 		tr.positions[h3] = ip.x;
@@ -255,15 +169,10 @@ function checkTransferCompletion(
 		);
 	}
 
-	const arrival = checkTransferArrival(
-		elapsedNow,
-		entry.transferTimeDays,
-		distToTarget,
-		SHIP_LOCAL_ORBIT,
-	);
-	if (arrival.arrived) {
+	// Simulation time is authoritative: proximity must not end a transfer early.
+	if (isTransferComplete(elapsedNow, entry.transferTimeDays)) {
 		gameLog(
-			`[transfer-complete] ${entry.data.name}: reason=${arrival.reason} dist=${distToTarget.toFixed(3)} t=${tNow.toFixed(4)} fuel=${entry.fuelKg.toFixed(0)}kg`,
+			`[transfer-complete] ${entry.data.name}: reason=time dist=${distToTarget.toFixed(3)} t=${tNow.toFixed(4)} fuel=${entry.fuelKg.toFixed(0)}kg`,
 		);
 		const entryAngle = tgt
 			? Math.atan2(
@@ -278,34 +187,23 @@ function checkTransferCompletion(
 /** Update a transferring ship's position for this frame, then check for completion. */
 function updateTransferringShip(entry: ShipEntry, simDt: number): void {
 	const elapsed = state.simTime.days - entry.transferStartTime;
-	const t = Math.min(elapsed / entry.transferTimeDays, 1);
-	const tEased = t * t * (3 - 2 * t);
-
-	const tgt = resolveTarget(entry.transferTarget);
-	if (tgt) maybeResplineTransfer(entry, tgt, tEased, elapsed);
-
-	// Re-read elapsed after potential re-spline (transferStartTime may have changed)
-	const elapsedNow = state.simTime.days - entry.transferStartTime;
-	const tNow = Math.min(elapsedNow / entry.transferTimeDays, 1);
-	const tEasedNow = tNow * tNow * (3 - 2 * tNow);
-	const p = transferPosition(entry, tEasedNow);
-
-	const final = tgt
-		? captureBlendPosition(
-				p,
-				{ x: tgt.mesh.position.x, y: tgt.mesh.position.y ?? 0, z: tgt.mesh.position.z },
-				stationKeepingOffset(tgt),
-				tNow,
-			)
+	const t =
+		entry.transferTimeDays > 0 ? Math.min(Math.max(elapsed / entry.transferTimeDays, 0), 1) : 1;
+	const progress = accelerateBrakeProgress(elapsed, entry.transferTimeDays);
+	const p = transferPosition(entry, progress);
+	const target = resolveTarget(entry.transferTarget);
+	const rendered = target
+		? captureBlendPosition(p, target.mesh.position, stationKeepingOffset(target), t)
 		: p;
-	entry.mesh.position.set(final.x, final.y, final.z);
+	entry.mesh.position.set(rendered.x, rendered.y, rendered.z);
+	updateTransferCue(entry, progress, t);
 
-	const substepsInjected = injectSubstepTrail(entry, simDt, tNow);
+	const substepsInjected = injectSubstepTrail(entry, simDt, t);
 	if (substepsInjected) {
 		applyTrailFade(entry.trail);
 		flushTrailGeometry(entry.trail);
 	}
-	checkTransferCompletion(entry, tgt, elapsedNow, tNow);
+	checkTransferCompletion(entry, resolveTarget(entry.transferTarget), elapsed, t);
 }
 
 /** Update mesh position for a comet body. */

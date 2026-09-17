@@ -371,6 +371,37 @@ describe("tickShipSimulation", () => {
 		expect(ship.fuelKg).toBeGreaterThanOrEqual(0);
 	});
 
+	it("consumes the full transfer fuel budget through exact arrival", () => {
+		const ship = mockShip({
+			fuelKg: 5000,
+			shipState: "transferring" as const,
+			transferStartTime: 100,
+			transferTimeDays: 10,
+			transferFuelTotal: 1000,
+		});
+
+		for (let simTime = 101; simTime <= 110; simTime++) {
+			tickShipSimulation(ship, 1, simTime);
+		}
+
+		expect(ship.fuelKg).toBeCloseTo(4000, 8);
+	});
+
+	it("burns only the overlap when one tick crosses transfer arrival", () => {
+		const ship = mockShip({
+			fuelKg: 5000,
+			shipState: "transferring" as const,
+			transferStartTime: 0,
+			transferTimeDays: 10,
+			transferFuelTotal: 1000,
+		});
+
+		// The tick covers days 9-11, but the transfer ends at day 10.
+		tickShipSimulation(ship, 2, 11);
+
+		expect(ship.fuelKg).toBeCloseTo(4900, 8);
+	});
+
 	it("shore leave gradually recovers morale and repairs hull", () => {
 		const ship = mockShip({
 			crew: { count: 50, morale: 50, lastShoreLeave: 0, deploymentLimit: 180 },

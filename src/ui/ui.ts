@@ -40,9 +40,32 @@ function handleBodyItemClick(e: MouseEvent, item: HTMLElement, entry: BodyEntry)
 	selectBody(entry);
 }
 
-const bodyListEl = document.getElementById("body-list") as HTMLElement;
+const bodyListEl = document.getElementById("body-list") as HTMLElement | null;
 const shipFuelSpans = new Map<string, HTMLSpanElement>();
 const bodyListNameSpans = new Map<string, HTMLSpanElement>();
+let surveyedOnlyFilter = false;
+
+function isSurveyed(entry: BodyEntry): boolean {
+	return isSurveyable(entry) && entry.survey.surveyLevel >= 1;
+}
+
+function filterMatches(entry: BodyEntry): boolean {
+	return !surveyedOnlyFilter || isSurveyed(entry);
+}
+
+export function setBodyListFilter(surveyedOnly: boolean): void {
+	surveyedOnlyFilter = surveyedOnly;
+	buildBodyList();
+}
+
+function updateBodyFilterUI(): void {
+	const active = document.getElementById("body-filter-active");
+	if (active) {
+		active.classList.toggle("hidden", !surveyedOnlyFilter);
+	}
+	const checkbox = document.getElementById("body-filter-surveyed") as HTMLInputElement | null;
+	if (checkbox) checkbox.checked = surveyedOnlyFilter;
+}
 
 function shipFuelHtml(entry: BodyEntry): string {
 	if (!isShipEntry(entry)) return "";
@@ -50,12 +73,15 @@ function shipFuelHtml(entry: BodyEntry): string {
 	return `<span class="ship-fuel-pct" style="font-size:10px; color:#888; margin-left:auto">${pct}%</span>`;
 }
 
-function buildBodyListItem(entry: BodyEntry): HTMLDivElement {
+function buildBodyListItem(entry: BodyEntry, dimmed = false, expanded = false): HTMLDivElement {
 	const hasMoons = entry.moons && entry.moons.length > 0;
 	const item = document.createElement("div");
-	item.className = "body-list-item";
+	item.className = `body-list-item${dimmed ? " body-list-context" : ""}`;
 
-	const toggleSpan = !isShipEntry(entry) && hasMoons ? `<span class="moon-toggle">[+]</span>` : "";
+	const toggleSpan =
+		!isShipEntry(entry) && hasMoons
+			? `<span class="moon-toggle">${expanded ? "[-]" : "[+]"}</span>`
+			: "";
 	item.innerHTML = `<span class="body-color-dot" style="background:${entry.data.color}"></span>
         <span class="body-list-name">${entry.data.name}</span>${shipFuelHtml(entry)}${toggleSpan}`;
 
@@ -64,32 +90,64 @@ function buildBodyListItem(entry: BodyEntry): HTMLDivElement {
 		if (spanEl) shipFuelSpans.set(entry.data.name, spanEl);
 	} else {
 		const nameSpan = item.querySelector(".body-list-name") as HTMLSpanElement;
-		if (nameSpan) bodyListNameSpans.set(entry.data.name, nameSpan);
+		if (nameSpan) {
+			nameSpan.classList.toggle("surveyed", isSurveyed(entry));
+			bodyListNameSpans.set(entry.data.name, nameSpan);
+		}
 	}
 	item.addEventListener("click", (e) => handleBodyItemClick(e, item, entry));
 	return item;
 }
 
-function buildMoonSublist(moons: BodyEntry[]): HTMLDivElement {
+function buildMoonSublist(moons: BodyEntry[], expanded = false): HTMLDivElement {
 	const moonList = document.createElement("div");
 	moonList.className = "moon-sublist";
-	moonList.style.display = "none";
+	moonList.style.display = expanded ? "" : "none";
 	for (const moon of moons) {
 		const mItem = document.createElement("div");
 		mItem.className = "body-list-item moon";
 		mItem.innerHTML = `<span class="body-color-dot" style="background:${moon.data.color}"></span>
             <span class="body-list-name">${moon.data.name}</span>`;
 		const moonNameSpan = mItem.querySelector(".body-list-name") as HTMLSpanElement;
-		if (moonNameSpan) bodyListNameSpans.set(moon.data.name, moonNameSpan);
+		if (moonNameSpan) {
+			moonNameSpan.classList.toggle("surveyed", isSurveyed(moon));
+			bodyListNameSpans.set(moon.data.name, moonNameSpan);
+		}
 		mItem.addEventListener("click", () => selectBody(moon));
 		moonList.appendChild(mItem);
 	}
 	return moonList;
 }
 
+function bodyListEntries(
+	entry: BodyEntry,
+): { parent: BodyEntry; moons: BodyEntry[]; context: boolean } | null {
+	if (!surveyedOnlyFilter) return { parent: entry, moons: entry.moons ?? [], context: false };
+	const moons = (entry.moons ?? []).filter(filterMatches);
+	if (!filterMatches(entry) && moons.length === 0) return null;
+	return { parent: entry, moons, context: !filterMatches(entry) };
+}
+
+function appendBodyListEntry(
+	list: HTMLElement,
+	result: NonNullable<ReturnType<typeof bodyListEntries>>,
+): void {
+	const expanded = surveyedOnlyFilter && result.moons.length > 0;
+	list.appendChild(buildBodyListItem(result.parent, result.context, expanded));
+	if (result.moons.length > 0) {
+		list.appendChild(buildMoonSublist(result.moons, expanded));
+	}
+}
+
+/* The body list intentionally follows the existing bodyMeshes scope. Asteroids are
+ * represented by belt points and station-keeping labels, not expanded into rows. */
 export function buildBodyList(): void {
 	shipFuelSpans.clear();
-	bodyListEl.innerHTML = "";
+	bodyListNameSpans.clear();
+	const listEl = bodyListEl ?? document.getElementById("body-list");
+	if (!listEl) return;
+	listEl.innerHTML = "";
+	updateBodyFilterUI();
 
 	const groups: Record<string, BodyEntry[]> = {};
 	const groupOrder = ["Star", "Planet", "Dwarf Planet", "Centaur", "Asteroid", "Comet", "Ship"];
@@ -111,8 +169,16 @@ export function buildBodyList(): void {
 	};
 
 	groupOrder.forEach((type) => {
-		const entries = groups[type];
-		if (!entries || entries.length === 0) return;
+		const entries = (groups[type] ?? [])
+			.map(bodyListEntries)
+			.filter((result): result is NonNullable<typeof result> => result !== null);
+		if (entries.length === 0) return;
+		const matchedCount = surveyedOnlyFilter
+			? entries.reduce(
+					(count, result) => count + (result.context ? result.moons.length : 1 + result.moons.length),
+					0,
+				)
+			: entries.length;
 
 		const section = document.createElement("div");
 		section.className = "body-group";
@@ -120,7 +186,7 @@ export function buildBodyList(): void {
 		const header = document.createElement("div");
 		header.className = "body-group-header";
 		const startCollapsed = type === "Centaur" || type === "Asteroid";
-		header.innerHTML = `<span class="body-group-toggle">${startCollapsed ? "[+]" : "[-]"}</span> ${groupLabels[type] || type} <span class="body-group-count">(${entries.length})</span>`;
+		header.innerHTML = `<span class="body-group-toggle">${startCollapsed ? "[+]" : "[-]"}</span> ${groupLabels[type] || type} <span class="body-group-count">(${matchedCount})</span>`;
 		section.appendChild(header);
 
 		const list = document.createElement("div");
@@ -135,15 +201,16 @@ export function buildBodyList(): void {
 			if (toggle) toggle.textContent = collapsed ? "[-]" : "[+]";
 		});
 
-		for (const entry of entries) {
-			list.appendChild(buildBodyListItem(entry));
-			if (entry.moons && entry.moons.length > 0) {
-				list.appendChild(buildMoonSublist(entry.moons));
-			}
-		}
+		for (const result of entries) appendBodyListEntry(list, result);
 
-		bodyListEl.appendChild(section);
+		listEl.appendChild(section);
 	});
+	if (listEl.children.length === 0 && surveyedOnlyFilter) {
+		const empty = document.createElement("div");
+		empty.className = "body-list-empty";
+		empty.textContent = "No surveyed bodies";
+		listEl.appendChild(empty);
+	}
 }
 
 // --- System switcher ---
@@ -717,6 +784,29 @@ function handleDebugStepKey(
 export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 	_loadSystem = loadSystem;
 
+	const bodyFilterBtn = document.getElementById("body-filter-btn");
+	const bodyFilterDropdown = document.getElementById("body-filter-dropdown");
+	const bodyFilterCheckbox = document.getElementById(
+		"body-filter-surveyed",
+	) as HTMLInputElement | null;
+	bodyFilterCheckbox?.addEventListener("change", () =>
+		setBodyListFilter(bodyFilterCheckbox.checked),
+	);
+	document.getElementById("body-filter-clear")?.addEventListener("click", () => {
+		setBodyListFilter(false);
+		bodyFilterDropdown?.classList.add("hidden");
+	});
+	bodyFilterBtn?.addEventListener("click", (event) => {
+		event.stopPropagation();
+		bodyFilterDropdown?.classList.toggle("hidden");
+	});
+	document.addEventListener("click", (event) => {
+		if (!bodyFilterDropdown?.contains(event.target as Node) && event.target !== bodyFilterBtn) {
+			bodyFilterDropdown?.classList.add("hidden");
+		}
+	});
+	updateBodyFilterUI();
+
 	// System switcher
 	document.getElementById("system-switcher-btn")?.addEventListener("click", () => {
 		const dropdown = document.getElementById("system-switcher-dropdown") as HTMLElement;
@@ -794,6 +884,7 @@ export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 	const speedBtn = document.getElementById("speed-selector-btn") as HTMLElement;
 	const speedListEl = document.getElementById("speed-list") as HTMLElement;
 	const pauseBtn = document.getElementById("btn-pause") as HTMLElement;
+	const presetBtns = document.querySelectorAll<HTMLElement>(".time-preset");
 	let activeScaleIndex = DEFAULT_SCALE_INDEX;
 	let paused = false;
 
@@ -801,6 +892,18 @@ export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 		speedBtn.textContent = paused ? "Paused ▾" : `${TIME_SCALES[activeScaleIndex].label} ▾`;
 		pauseBtn.textContent = paused ? "|>" : "||";
 		pauseBtn.classList.toggle("active", paused);
+		for (const button of presetBtns) {
+			button.classList.toggle("active", Number(button.dataset.speedIndex) === activeScaleIndex);
+		}
+	}
+
+	function selectTimeScale(index: number): void {
+		activeScaleIndex = Math.max(0, Math.min(index, TIME_SCALES.length - 1));
+		state.timeSpeed = TIME_SCALES[activeScaleIndex].speed;
+		paused = false;
+		updateSpeedBtn();
+		state.renderNeeded = true;
+		window.dispatchEvent(new Event("wake-render"));
 	}
 
 	function buildSpeedList(): void {
@@ -813,14 +916,9 @@ export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 			const unit = scale.label.slice(spaceIdx + 1);
 			item.innerHTML = `<span class="speed-num">${num}</span> ${unit}`;
 			item.addEventListener("click", () => {
-				activeScaleIndex = i;
-				state.timeSpeed = scale.speed;
-				paused = false;
-				updateSpeedBtn();
+				selectTimeScale(i);
 				buildSpeedList();
 				speedDropdown.classList.add("hidden");
-				state.renderNeeded = true;
-				window.dispatchEvent(new Event("wake-render"));
 			});
 			speedListEl.appendChild(item);
 		});
@@ -854,25 +952,18 @@ export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 		bgSimBtn.classList.toggle("active", state.backgroundSim);
 	});
 
-	// Advance-to-next-event button
-	const advanceBtn = document.getElementById("btn-advance") as HTMLElement;
-	let advanceMode = false;
-	let savedPauseConfig: typeof state.notificationPauseConfig | null = null;
-
-	advanceBtn.addEventListener("click", () => {
-		savedPauseConfig = { ...state.notificationPauseConfig };
-		for (const key of Object.keys(state.notificationPauseConfig) as Array<
-			keyof typeof state.notificationPauseConfig
-		>) {
-			state.notificationPauseConfig[key] = true;
-		}
-		advanceMode = true;
-		state.timeSpeed = 30;
-		paused = false;
-		updateSpeedBtn();
-		state.renderNeeded = true;
-		window.dispatchEvent(new Event("wake-render"));
+	// Step through common speeds or jump directly to a preset.
+	document.getElementById("btn-slower")?.addEventListener("click", () => {
+		selectTimeScale(activeScaleIndex - 1);
 	});
+	document.getElementById("btn-advance")?.addEventListener("click", () => {
+		selectTimeScale(activeScaleIndex + 1);
+	});
+	for (const button of presetBtns) {
+		button.addEventListener("click", () => {
+			selectTimeScale(Number(button.dataset.speedIndex));
+		});
+	}
 
 	// Sync pause button when timeSpeed is changed externally (e.g., by notification system)
 	window.addEventListener("wake-render", () => {
@@ -880,12 +971,6 @@ export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 		if (shouldBePaused !== paused) {
 			paused = shouldBePaused;
 			updateSpeedBtn();
-		}
-		// Restore pause config when advance mode completes (game paused by an event)
-		if (advanceMode && state.timeSpeed === 0 && savedPauseConfig) {
-			state.notificationPauseConfig = savedPauseConfig;
-			savedPauseConfig = null;
-			advanceMode = false;
 		}
 	});
 

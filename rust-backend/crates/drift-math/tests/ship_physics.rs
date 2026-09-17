@@ -464,4 +464,34 @@ mod find_affordable_accel_g {
         assert!(r.total_fuel_kg <= budget);
         assert!(r.transfer_days > full_cost.transfer_days);
     }
+
+    #[test]
+    fn finds_affordable_middle_when_both_throttle_bounds_are_too_costly() {
+        let isp = 100_000.0;
+        let min_accel = 0.001;
+        let max_accel = 10.0;
+        let budget = 3_500.0;
+        assert!(
+            compute_total_fuel_cost(DIST_KM, min_accel, isp, 5_000.0, 50_000.0, 1.0, 1.0)
+                .total_fuel_kg
+                > budget
+        );
+        assert!(
+            compute_total_fuel_cost(DIST_KM, max_accel, isp, 5_000.0, 50_000.0, 1.0, 1.0)
+                .total_fuel_kg
+                > budget
+        );
+        assert!(
+            compute_total_fuel_cost(DIST_KM, 0.01, isp, 5_000.0, 50_000.0, 1.0, 1.0).total_fuel_kg
+                < budget
+        );
+
+        let result = find_affordable_accel_g(
+            DIST_KM, isp, 5_000.0, 50_000.0, max_accel, budget, 1.0, 1.0, min_accel,
+        );
+        let r = result.expect("expected non-null result");
+        assert!(r.accel_g > 0.01);
+        assert!(r.accel_g < max_accel);
+        assert!(r.total_fuel_kg <= budget);
+    }
 }

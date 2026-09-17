@@ -9,13 +9,8 @@ import {
 } from "../core/commands";
 import { findBody } from "../core/entities";
 import { state } from "../core/state";
+import { previewTransfer } from "../core/transfers";
 import { RESOURCES } from "../data/resources";
-import {
-	brachistochroneDeltaV,
-	brachistochroneTime,
-	ENGINE_TYPES,
-	G_ACCEL,
-} from "../math/ship-physics";
 import { initiateTransfer } from "../rendering/rendering";
 import type {
 	CommandCondition,
@@ -25,7 +20,6 @@ import type {
 	MissionStepType,
 	ShipEntry,
 } from "../types";
-import { isShipEntry } from "../types";
 
 const COMMAND_NAMES: Record<CommandType, string> = {
 	"survey-nearest": "Survey nearest",
@@ -86,25 +80,23 @@ function buildTransferBodyList(
 	backItem.addEventListener("click", onBack);
 	parentDropdown.appendChild(backItem);
 
-	const engine = ENGINE_TYPES.find((e) => e.id === ship.engineId);
-	const hostEntry = state.bodyMeshes.find(
-		(e) => e.data.name === ship.hostPlanetName && !e.isMoon && !isShipEntry(e),
-	);
-	const r1 = hostEntry ? hostEntry.data.distance : ship.data.distance;
-	const accelMS2 = engine ? engine.accelG * G_ACCEL : 0;
-
 	const destinations = state.bodyMeshes.filter((e) => e.data.type === categoryType);
 	for (const dest of destinations) {
 		const item = document.createElement("div");
 		item.className = "cmd-preset-item";
 
-		if (dest.data.distance !== r1 && accelMS2 > 0) {
-			const dv = brachistochroneDeltaV(r1, dest.data.distance, accelMS2);
-			const days = brachistochroneTime(r1, dest.data.distance, accelMS2);
-			const timeStr = days < 1 ? `${Math.round(days * 24)}h` : `${days.toFixed(1)}d`;
-			item.textContent = `${dest.data.name} (${Math.round(dv)} km/s, ${timeStr})`;
-		} else {
+		const preview = previewTransfer(ship, dest);
+		if (dest.data.name === ship.hostPlanetName) {
 			item.textContent = `${dest.data.name} (here)`;
+		} else if (preview) {
+			const timeStr =
+				preview.transferDays < 1
+					? `${Math.round(preview.transferDays * 24)}h`
+					: `${preview.transferDays.toFixed(1)}d`;
+			item.textContent = `${dest.data.name} (${Math.round(preview.deltaVKmS)} km/s, ${timeStr})`;
+		} else {
+			// Keep unavailable destinations selectable/identifiable; execution provides the reason.
+			item.textContent = dest.data.name;
 		}
 
 		item.addEventListener("click", () => {

@@ -369,6 +369,8 @@ function restoreTransferState(ship: ShipEntry, saved: SavedShipData): void {
 	ship.transferTarget = saved.transferTarget;
 	ship.transferStartTime = saved.transferStartTime ?? 0;
 	ship.transferTimeDays = saved.transferTimeDays ?? 0;
+	ship.transferDisplayStart = ship.transferStartTime;
+	ship.transferDisplayDays = ship.transferTimeDays;
 	ship.transferFuelTotal = saved.transferFuelTotal ?? 0;
 	applySplineFields(ship, saved);
 }

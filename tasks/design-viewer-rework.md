@@ -138,7 +138,7 @@ The current design viewer uses a continuous slider for engine power modifier. Au
 - No version bump needed (optional fields with `??` defaults)
 
 ### Phase F: Documentation & Commit
-**Files:** `.claude/CLAUDE.md`, `tasks/decisions.md`, memory
+**Files:** `AGENTS.md`, `tasks/decisions.md`, memory
 **Dependencies:** All phases complete
 **Agent:** haiku
 

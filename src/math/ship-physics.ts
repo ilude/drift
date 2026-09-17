@@ -12,6 +12,8 @@ import type {
 
 // --- Constants ---
 
+const THROTTLE_SEARCH_ITERATIONS = 40;
+
 export const AU_TO_KM: number = 149_597_870.7;
 export const G_ACCEL: number = 9.80665; // m/s², standard gravity
 
@@ -188,8 +190,8 @@ export function computeTotalFuelCost(
 }
 
 /**
- * Binary-search for the highest acceleration a ship can afford for a transfer.
- * Returns null if even minimum acceleration exceeds the fuel budget.
+ * Find the highest acceleration a ship can afford for a transfer.
+ * Returns null if the minimum possible fuel cost exceeds the fuel budget.
  */
 export function findAffordableAccelG(
 	distKm: number,
@@ -215,13 +217,27 @@ export function findAffordableAccelG(
 		};
 	}
 
-	// Check if even minimum accel is unaffordable
-	if (fc(minAccelG).totalFuelKg > fuelBudgetKg) return null;
+	// The operational burn makes the cost curve U-shaped: very low
+	// acceleration takes long enough to consume more fuel. Find the minimum
+	// in log-acceleration space before searching its increasing (upper) branch.
+	let minLo = Math.log(minAccelG);
+	let minHi = Math.log(maxAccelG);
+	for (let i = 0; i < THROTTLE_SEARCH_ITERATIONS; i++) {
+		const left = minLo + (minHi - minLo) / 3;
+		const right = minHi - (minHi - minLo) / 3;
+		if (fc(Math.exp(left)).totalFuelKg <= fc(Math.exp(right)).totalFuelKg) {
+			minHi = right;
+		} else {
+			minLo = left;
+		}
+	}
+	const minimumAccel = Math.exp((minLo + minHi) / 2);
+	if (fc(minimumAccel).totalFuelKg > fuelBudgetKg) return null;
 
-	// Binary search for the highest affordable acceleration
-	let lo = minAccelG;
+	// Binary search for the highest affordable acceleration on the upper branch.
+	let lo = minimumAccel;
 	let hi = maxAccelG;
-	for (let i = 0; i < 20; i++) {
+	for (let i = 0; i < THROTTLE_SEARCH_ITERATIONS; i++) {
 		const mid = (lo + hi) / 2;
 		if (fc(mid).totalFuelKg <= fuelBudgetKg) {
 			lo = mid;

@@ -2,6 +2,8 @@
 
 // --- Constants ---
 
+const THROTTLE_SEARCH_ITERATIONS: usize = 40;
+
 pub const AU_TO_KM: f64 = 149_597_870.7;
 pub const G_ACCEL: f64 = 9.80665; // m/s², standard gravity
 pub const MU_SUN_KM3_S2: f64 = 1.327_124_400_18e11;
@@ -184,8 +186,8 @@ pub fn compute_total_fuel_cost(
     }
 }
 
-/// Binary-search for the highest acceleration a ship can afford for a transfer.
-/// Returns None if even minimum acceleration exceeds the fuel budget.
+/// Find the highest acceleration a ship can afford for a transfer.
+/// Returns None if the minimum possible fuel cost exceeds the fuel budget.
 #[allow(clippy::too_many_arguments)]
 pub fn find_affordable_accel_g(
     dist_km: f64,
@@ -219,13 +221,28 @@ pub fn find_affordable_accel_g(
         });
     }
 
-    if fc(min_accel_g).total_fuel_kg > fuel_budget_kg {
+    // Operational burn makes the cost curve U-shaped: very low acceleration
+    // takes long enough to consume more fuel. Find the minimum in
+    // log-acceleration space before searching its increasing (upper) branch.
+    let mut min_lo = min_accel_g.ln();
+    let mut min_hi = max_accel_g.ln();
+    for _ in 0..THROTTLE_SEARCH_ITERATIONS {
+        let left = min_lo + (min_hi - min_lo) / 3.0;
+        let right = min_hi - (min_hi - min_lo) / 3.0;
+        if fc(left.exp()).total_fuel_kg <= fc(right.exp()).total_fuel_kg {
+            min_hi = right;
+        } else {
+            min_lo = left;
+        }
+    }
+    let minimum_accel = ((min_lo + min_hi) / 2.0).exp();
+    if fc(minimum_accel).total_fuel_kg > fuel_budget_kg {
         return None;
     }
 
-    let mut lo = min_accel_g;
+    let mut lo = minimum_accel;
     let mut hi = max_accel_g;
-    for _ in 0..20 {
+    for _ in 0..THROTTLE_SEARCH_ITERATIONS {
         let mid = (lo + hi) / 2.0;
         if fc(mid).total_fuel_kg <= fuel_budget_kg {
             lo = mid;
