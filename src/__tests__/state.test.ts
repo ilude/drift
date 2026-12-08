@@ -2,7 +2,9 @@
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { computeColonySupplies } from "../core/colony-economy";
 import { defaultGovernorPolicy } from "../core/governor";
+import { assignAcademyInstructor, getAcademyInstructor, seedPersonnel } from "../core/personnel";
 import {
 	formatDateTime,
 	loadSavedState,
@@ -515,8 +517,8 @@ describe("transfer state persistence", () => {
 		state.currentSystemKey = "sol";
 		state.randomClickCount = 0;
 		state.discoveredSystems = new Map([
-			["sol", { name: "Sol", seed: 0, systemData: null }],
-			["alpha-centauri", { name: "Alpha Centauri", seed: 12345, systemData: null }],
+			["sol", { name: "Sol", seed: null, systemData: { luminosity: 1 } }],
+			["alpha-centauri", { name: "Alpha Centauri", seed: 12345, systemData: { luminosity: 1.2 } }],
 		]) as unknown as typeof state.discoveredSystems;
 
 		saveState();
@@ -528,10 +530,11 @@ describe("transfer state persistence", () => {
 			key: "alpha-centauri",
 			name: "Alpha Centauri",
 			seed: 12345,
+			luminosity: 1.2,
 		});
 	});
 
-	it("saveState and restoreColonyState round-trip colonies", () => {
+	it("saveState and restoreColonyState round-trip colonies and instructor billets in v12", () => {
 		state.colonies = new Map([
 			[
 				"Earth",
@@ -553,6 +556,7 @@ describe("transfer state persistence", () => {
 						automatedMine: 0,
 						massDriver: 0,
 						fuelRefinery: 0,
+						hydroponics: 0,
 					},
 					stockpile: {
 						fuelKg: 12345,
@@ -566,7 +570,10 @@ describe("transfer state persistence", () => {
 					shipbuildProjects: [],
 					academyTrack: "science",
 					massDriverTarget: null,
+					massDriverResource: null,
 					academyProgress: 0,
+					instructorId: null,
+					instructorFocus: null,
 					governorId: null,
 					governorPolicy: defaultGovernorPolicy(),
 				},
@@ -579,10 +586,17 @@ describe("transfer state persistence", () => {
 		state.currentSystemKey = "sol";
 		state.randomClickCount = 0;
 		state.discoveredSystems = new Map();
+		state.officers.clear();
+		seedPersonnel("Earth", 0, true);
+		const [officer] = state.officers.values();
+		const colony = state.colonies.get("Earth");
+		if (!colony || !officer) throw new Error("Missing academy or officer");
+		expect(assignAcademyInstructor(colony, officer.id, "survey")).toBe(true);
 
 		saveState();
 		const loaded = loadSavedState();
 		if (!loaded) throw new Error("loadSavedState returned null");
+		expect(loaded.version).toBe(12);
 
 		state.colonies.clear();
 		restoreColonyState(loaded);
@@ -594,7 +608,14 @@ describe("transfer state persistence", () => {
 				researchPoints: 42,
 			}),
 		);
-		expect(state.colonies.get("Earth")?.stockpile.resources.iron).toBe(99);
+		const restored = state.colonies.get("Earth");
+		if (!restored) throw new Error("Missing restored colony");
+		expect(restored.stockpile.resources.iron).toBe(99);
+		expect(restored).toMatchObject({ instructorId: officer.id, instructorFocus: "survey" });
+		expect(getAcademyInstructor(restored)?.assignment).toEqual({
+			kind: "academy",
+			bodyName: "Earth",
+		});
 	});
 
 	it("loadSavedState migrates v3 save with singular .ship to v5", () => {
@@ -625,6 +646,104 @@ describe("transfer state persistence", () => {
 	it("loadSavedState returns null for corrupted JSON", () => {
 		localStorage.setItem("solar-sim-state", "not valid json {{{");
 		expect(loadSavedState()).toBeNull();
+	});
+});
+
+describe("v12 save migration", () => {
+	const base = {
+		simTime: 0,
+		currentSystemKey: "sol",
+		randomClickCount: 0,
+		discoveredSystems: [],
+		ships: [],
+	};
+
+	it("preserves the supply runway of a v10 Earth colony with no school or officer roster", () => {
+		localStorage.setItem(
+			"solar-sim-state",
+			JSON.stringify({
+				...base,
+				version: 10,
+				colonies: [
+					{
+						name: "Earth Colony",
+						bodyName: "Earth",
+						population: 5_000_000_000,
+						habitability: 1,
+						installations: {
+							constructionFactory: 4,
+							repairYard: 4,
+							fuelDepot: 4,
+							mine: 2,
+							lab: 4,
+							academy: 1,
+							storage: 6,
+							shipyard: 1,
+							automatedMine: 0,
+							massDriver: 0,
+							fuelRefinery: 1,
+						},
+						stockpile: { fuelKg: 2_000_000, supplies: 500_000_000, resources: {}, flatPacked: {} },
+					},
+				],
+			}),
+		);
+		const saved = loadSavedState();
+		expect(saved?.version).toBe(12);
+		expect(saved?.officers).toBeUndefined();
+		restoreColonyState(saved);
+		const colony = state.colonies.get("Earth");
+		if (!colony) throw new Error("Earth was not restored");
+		expect(colony.installations).toMatchObject({ school: 0, hydroponics: 0 });
+		expect(colony.stockpile.supplies).toBeCloseTo(100_000);
+		expect(computeColonySupplies(colony, 1)).toEqual({
+			consumption: 1000,
+			production: 0,
+			net: -1000,
+			deficit: 1000,
+			runway: 100,
+		});
+	});
+
+	it("adds missing guaranteed seams without replacing surveyed levels or mined deposits", () => {
+		const iron = {
+			resourceId: "iron",
+			quantity: 1000,
+			mined: 29,
+			accessibility: 0.6,
+			minSurveyLevel: 1,
+		};
+		const seams = [
+			["Luna", "palladium"],
+			["Mars", "caritene"],
+			["Ceres", "heliate"],
+			["Europa", "nemorin"],
+		] as const;
+		const existing = { ...iron, resourceId: "palladium", mined: 5 };
+		localStorage.setItem(
+			"solar-sim-state",
+			JSON.stringify({
+				...base,
+				version: 11,
+				surveys: {
+					bodies: seams.map(([name], index) => [
+						name,
+						{ surveyLevel: index === 0 ? 1 : 2, deposits: name === "Luna" ? [iron, existing] : [iron] },
+					]),
+					asteroids: [],
+				},
+			}),
+		);
+		const saved = loadSavedState();
+		expect(saved?.version).toBe(12);
+		const surveys = new Map(saved?.surveys?.bodies);
+		expect(surveys.get("Luna")?.deposits).toEqual([iron, existing]);
+		for (const [name, resourceId] of seams.slice(1)) {
+			expect(surveys.get(name)).toMatchObject({
+				surveyLevel: 2,
+				deposits: [iron, expect.objectContaining({ resourceId, mined: 0 })],
+			});
+		}
 	});
 });
 

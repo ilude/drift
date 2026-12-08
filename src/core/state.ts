@@ -1,7 +1,12 @@
+import { getHullMaterial } from "../data/components";
+import { crewDeploymentDays, findResearch } from "../data/research";
+import { getSolStarterSeams } from "../data/resources";
+import { deriveOperationalProfile } from "../math/ship-design-calc";
 import type {
 	AppState,
 	CategoryKey,
 	CategoryVisibility,
+	ColonyProductionProject,
 	ColonyState,
 	FleetState,
 	IdCounters,
@@ -12,6 +17,13 @@ import type {
 	SurveyState,
 } from "../types";
 import { isShipEntry, isSurveyable } from "../types";
+import {
+	computeSupplyDrain,
+	getColonyDailySupplyDrain,
+	getConstructionDef,
+	getProductionDef,
+	normalizeInstallations,
+} from "./colony-economy";
 import { GameClock } from "./game-clock";
 import { defaultGovernorPolicy, GOVERNOR_LOG_LIMIT } from "./governor";
 
@@ -69,7 +81,7 @@ export function speedLabel(timeSpeed: number): string {
 
 export const MASTER_SEED: number = 42;
 const SAVE_KEY = "solar-sim-state";
-const SAVE_VERSION = 11;
+const SAVE_VERSION = 12;
 
 function newIdCounters(): IdCounters {
 	return {
@@ -95,6 +107,7 @@ export const state: AppState = {
 	timeSpeed: 1,
 	backgroundSim: false,
 	currentSystemKey: "sol",
+	systemLuminosity: 1,
 	discoveredSystems: new Map(),
 	masterRng: null,
 	randomClickCount: 0,
@@ -141,6 +154,7 @@ export const state: AppState = {
 	officers: new Map(),
 	administrators: new Map(),
 	fleets: new Map(),
+	lostShips: [],
 	researchProjects: new Map(),
 	gameLog: [],
 	researchedTechs: new Set(),
@@ -217,80 +231,87 @@ export function restoreSurveyState(saved: SavedStateData): void {
 }
 
 export function saveState(): boolean {
-	const systems: Array<{ key: string; name: string; seed: number }> = [];
+	const systems: SavedStateData["discoveredSystems"] = [];
 	state.discoveredSystems.forEach((sys, key) => {
-		if (key === "sol") return;
-		systems.push({ key, name: sys.name, seed: sys.seed as number });
+		if (key === "sol" || sys.seed === null) return;
+		systems.push({ key, name: sys.name, seed: sys.seed, luminosity: sys.systemData.luminosity });
 	});
-	const ships: SavedShipData[] = state.bodyMeshes.filter(isShipEntry).map((ship) => ({
-		name: ship.data.name,
-		id: ship.id,
-		designId: ship.designId,
-		color: ship.data.color,
-		stats: ship.designStats,
-		dryMassKg: ship.dryMassKg,
-		fuelCapacityKg: ship.fuelCapacityKg,
-		action: ship.action,
-		immediateCommand: ship.immediateCommand,
-		stationTarget: ship.stationTarget,
-		angle: ship.angle,
-		orbitA: ship.orbitA,
-		distance: ship.data.distance,
-		position: ship.mesh?.position && {
-			x: ship.mesh.position.x,
-			y: ship.mesh.position.y,
-			z: ship.mesh.position.z,
-		},
-		pendingTransfer: ship.pendingTransfer,
-		missionTransferStepId: ship.missionTransferStepId,
-		cargoTransfer: ship.cargoTransfer,
-		hostPlanetName: ship.hostPlanetName,
-		keelDate: ship.keelDate,
-		fuelKg: ship.fuelKg,
-		engineId: ship.engineId,
-		crew: { ...ship.crew },
-		captainId: ship.captainId,
-		fleetId: ship.fleetId,
-		fleetCompletedOrderId: ship.fleetCompletedOrderId,
-		passengers: (ship.passengers ?? []).map((passenger) => ({ ...passenger })),
-		maintenance: { ...ship.maintenance },
-		commandTree: { entries: [...ship.commandTree.entries] },
-		cargoHold: { ...(ship.cargoHold ?? {}) },
-		missionOrders: (ship.missionOrders ?? []).map((s) => ({ ...s })),
-		missionOrderIndex: ship.missionOrderIndex ?? 0,
-		...(ship.surveyPlan
-			? {
-					surveyPlan: {
-						targets: [...ship.surveyPlan.targets],
-						accelG: ship.surveyPlan.accelG,
-						returnFuelKg: ship.surveyPlan.returnFuelKg,
-					},
-				}
-			: {}),
-		...(ship.shipState === "transferring"
-			? {
-					shipState: ship.shipState,
-					transferTarget: ship.transferTarget ?? undefined,
-					transferStartTime: ship.transferStartTime,
-					transferTimeDays: ship.transferTimeDays,
-					transferFuelTotal: ship.transferFuelTotal,
-					transferDisplayStart: ship.transferDisplayStart,
-					transferDisplayDays: ship.transferDisplayDays,
-					p0x: ship.p0x,
-					p0y: ship.p0y,
-					p0z: ship.p0z,
-					t0x: ship.t0x,
-					t0y: ship.t0y,
-					t0z: ship.t0z,
-					p1x: ship.p1x,
-					p1y: ship.p1y,
-					p1z: ship.p1z,
-					t1x: ship.t1x,
-					t1y: ship.t1y,
-					t1z: ship.t1z,
-				}
-			: {}),
-	}));
+	const ships: SavedShipData[] = state.bodyMeshes
+		.filter(isShipEntry)
+		.filter((ship) => ship.status !== "lost")
+		.map((ship) => ({
+			name: ship.data.name,
+			id: ship.id,
+			designId: ship.designId,
+			status: ship.status,
+			burnMode: ship.burnMode,
+			color: ship.data.color,
+			stats: ship.designStats,
+			dryMassKg: ship.dryMassKg,
+			fuelCapacityKg: ship.fuelCapacityKg,
+			action: ship.action,
+			immediateCommand: ship.immediateCommand,
+			stationTarget: ship.stationTarget,
+			angle: ship.angle,
+			orbitA: ship.orbitA,
+			distance: ship.data.distance,
+			position: ship.mesh?.position && {
+				x: ship.mesh.position.x,
+				y: ship.mesh.position.y,
+				z: ship.mesh.position.z,
+			},
+			pendingTransfer: ship.pendingTransfer,
+			missionTransferStepId: ship.missionTransferStepId,
+			cargoTransfer: ship.cargoTransfer,
+			hostPlanetName: ship.hostPlanetName,
+			keelDate: ship.keelDate,
+			fuelKg: ship.fuelKg,
+			engineId: ship.engineId,
+			crew: { ...ship.crew },
+			captainId: ship.captainId,
+			fleetId: ship.fleetId,
+			fleetCompletedOrderId: ship.fleetCompletedOrderId,
+			passengers: (ship.passengers ?? []).map((passenger) => ({ ...passenger })),
+			maintenance: { ...ship.maintenance },
+			commandTree: { entries: [...ship.commandTree.entries] },
+			cargoHold: { ...(ship.cargoHold ?? {}) },
+			missionOrders: (ship.missionOrders ?? []).map((s) => ({ ...s })),
+			missionOrderIndex: ship.missionOrderIndex ?? 0,
+			...(ship.surveyPlan
+				? {
+						surveyPlan: {
+							targets: [...ship.surveyPlan.targets],
+							accelG: ship.surveyPlan.accelG,
+							returnFuelKg: ship.surveyPlan.returnFuelKg,
+						},
+					}
+				: {}),
+			...(ship.shipState === "transferring"
+				? {
+						shipState: ship.shipState,
+						transferTarget: ship.transferTarget ?? undefined,
+						transferOrigin: ship.transferOrigin,
+						transferStartTime: ship.transferStartTime,
+						transferTimeDays: ship.transferTimeDays,
+						transferFuelTotal: ship.transferFuelTotal,
+						transferAccelG: ship.transferAccelG,
+						transferDisplayStart: ship.transferDisplayStart,
+						transferDisplayDays: ship.transferDisplayDays,
+						p0x: ship.p0x,
+						p0y: ship.p0y,
+						p0z: ship.p0z,
+						t0x: ship.t0x,
+						t0y: ship.t0y,
+						t0z: ship.t0z,
+						p1x: ship.p1x,
+						p1y: ship.p1y,
+						p1z: ship.p1z,
+						t1x: ship.t1x,
+						t1y: ship.t1y,
+						t1z: ship.t1z,
+					}
+				: {}),
+		}));
 
 	const data: SavedStateData = {
 		version: SAVE_VERSION,
@@ -300,23 +321,7 @@ export function saveState(): boolean {
 		personnelRngDraws: state.personnelRngDraws,
 		discoveredSystems: systems,
 		ships,
-		colonies: Array.from(state.colonies.values()).map((colony) => ({
-			...colony,
-			governorPolicy: copyGovernorPolicy(colony.governorPolicy),
-			installations: { ...colony.installations },
-			stockpile: {
-				fuelKg: colony.stockpile.fuelKg,
-				supplies: colony.stockpile.supplies,
-				resources: { ...colony.stockpile.resources },
-				flatPacked: { ...colony.stockpile.flatPacked },
-			},
-			constructionProjects: (colony.constructionProjects ?? []).map((project) => ({ ...project })),
-			productionProjects: (colony.productionProjects ?? []).map((project) => ({ ...project })),
-			shipbuildProjects: (colony.shipbuildProjects ?? []).map((project) => ({
-				...project,
-				resourceCost: { ...project.resourceCost },
-			})),
-		})),
+		colonies: Array.from(state.colonies.values(), deepCopyColony),
 		scientists: Array.from(state.scientists.values()).map((scientist) => ({
 			...scientist,
 			projectQueue: [...scientist.projectQueue],
@@ -327,6 +332,7 @@ export function saveState(): boolean {
 		officers: [...state.officers.values()],
 		administrators: [...state.administrators.values()],
 		fleets: [...state.fleets.values()].map(copyFleet),
+		lostShips: state.lostShips.map(copyLostShip),
 		researchProjects: Array.from(state.researchProjects.values()).map((project) => ({ ...project })),
 		gameLog: state.gameLog.map((entry) => ({
 			...entry,
@@ -381,6 +387,50 @@ function migrateColoniesV9(colonies: SavedStateData["colonies"]): void {
 	}
 }
 
+function migrateEarthSupplies(colony: ColonyState): void {
+	if (colony.bodyName !== "Earth") return;
+	const oldDrain =
+		computeSupplyDrain(colony.population, 1, 1) + (colony.installations.school ?? 0) * 25;
+	const newDrain = getColonyDailySupplyDrain(colony, 1);
+	if (oldDrain > 0) colony.stockpile.supplies *= newDrain / oldDrain;
+}
+
+function migrateProductionV12(project: ColonyProductionProject): void {
+	const def = getProductionDef(project.itemId);
+	if (!def) return;
+	project.totalBp = def.bpCost;
+	project.resourceCost = { ...def.resourceCost };
+	project.consumed = {};
+}
+
+function migrateColoniesV12(colonies: SavedStateData["colonies"]): void {
+	for (const colony of colonies ?? []) {
+		colony.installations = normalizeInstallations(colony.installations);
+		migrateEarthSupplies(colony);
+		colony.massDriverResource = null;
+		for (const project of colony.constructionProjects ?? []) {
+			if (String(project.installationId) === "lab") project.installationId = "research-lab";
+			const def = getConstructionDef(project.installationId);
+			project.totalBp = def.bpCost;
+			project.resourceCost = { ...def.resourceCost };
+			project.consumed = {};
+		}
+		for (const project of colony.productionProjects ?? []) migrateProductionV12(project);
+		for (const project of colony.shipbuildProjects ?? []) project.consumed = {};
+	}
+}
+
+function migrateSolSeams(saved: SavedStateData): void {
+	if (saved.currentSystemKey !== "sol") return;
+	for (const [name, survey] of saved.surveys?.bodies ?? []) {
+		if (survey.surveyLevel <= 0) continue;
+		for (const seam of getSolStarterSeams(name)) {
+			if (!survey.deposits.some((deposit) => deposit.resourceId === seam.resourceId))
+				survey.deposits.push(seam);
+		}
+	}
+}
+
 function migrateVersionedState(migrated: SavedStateData): SavedStateData {
 	if (migrated.version === 4) migrated.version = 5;
 	if (migrated.version === 5) {
@@ -398,6 +448,11 @@ function migrateVersionedState(migrated: SavedStateData): SavedStateData {
 		migrated.version = 10;
 	}
 	if (migrated.version === 10) migrated.version = 11;
+	if (migrated.version === 11) {
+		migrateColoniesV12(migrated.colonies);
+		migrateSolSeams(migrated);
+		migrated.version = 12;
+	}
 	return migrated;
 }
 
@@ -447,7 +502,15 @@ function restoreShipLocation(ship: ShipEntry, saved: SavedShipData): void {
 	ship.engineId = saved.engineId;
 	ship.hostPlanetName = saved.hostPlanetName;
 	if (saved.designId !== undefined) ship.designId = saved.designId;
-	ship.designStats = saved.stats ? { ...saved.stats } : ship.designStats;
+	if (saved.stats) {
+		const profile = saved.stats.operationalProfile;
+		ship.designStats = {
+			...saved.stats,
+			operationalProfile: profile
+				? Object.freeze({ ...profile })
+				: ship.designStats?.operationalProfile,
+		};
+	}
 	ship.dryMassKg = saved.dryMassKg ?? ship.dryMassKg;
 	ship.fuelCapacityKg = saved.fuelCapacityKg ?? ship.fuelCapacityKg;
 	ship.angle = saved.angle ?? ship.angle;
@@ -456,8 +519,21 @@ function restoreShipLocation(ship: ShipEntry, saved: SavedShipData): void {
 	if (saved.position) ship.mesh.position.set(saved.position.x, saved.position.y, saved.position.z);
 }
 
+function restoreCrewDeployment(ship: ShipEntry): void {
+	const profile =
+		ship.designStats?.operationalProfile ??
+		state.shipDesigns.get(ship.designId ?? "")?.operationalProfile;
+	if (profile?.autonomousCore) ship.crew.count = 0;
+	ship.crew.deploymentLimit = crewDeploymentDays(
+		ship.crew.count,
+		profile?.deploymentDays ?? 180,
+		state.researchedTechs,
+	);
+}
+
 function restoreShipFields(ship: ShipEntry, saved: SavedShipData): void {
 	if (saved.crew) ship.crew = { ...ship.crew, ...saved.crew };
+	if (ship.crew) restoreCrewDeployment(ship);
 	if (saved.maintenance) {
 		ship.maintenance = { ...ship.maintenance, ...saved.maintenance };
 		// Ensure new fields exist (forward compat)
@@ -465,6 +541,9 @@ function restoreShipFields(ship: ShipEntry, saved: SavedShipData): void {
 		ship.maintenance.lastRefitAge ??= 0;
 	}
 	if (saved.commandTree) ship.commandTree = saved.commandTree;
+	ship.status = saved.status;
+	ship.burnMode = saved.burnMode === "sprint" ? "sprint" : "cruise";
+	ship.transferAccelG = saved.transferAccelG;
 	ship.captainId = saved.captainId ?? null;
 	ship.fleetId = saved.fleetId ?? null;
 	ship.fleetCompletedOrderId = saved.fleetCompletedOrderId ?? null;
@@ -477,7 +556,9 @@ function restoreShipOrders(ship: ShipEntry, saved: SavedShipData): void {
 	ship.stationTarget = saved.stationTarget ?? null;
 	ship.pendingTransfer = saved.pendingTransfer ?? null;
 	ship.missionTransferStepId = saved.missionTransferStepId ?? null;
-	ship.cargoTransfer = saved.cargoTransfer ? { ...saved.cargoTransfer } : undefined;
+	ship.cargoTransfer = saved.cargoTransfer
+		? { ...saved.cargoTransfer, elapsedDays: saved.cargoTransfer.elapsedDays ?? 0 }
+		: undefined;
 	if (saved.surveyPlan) {
 		ship.surveyPlan = { ...saved.surveyPlan, returnFuelKg: saved.surveyPlan.returnFuelKg ?? 0 };
 	} else {
@@ -512,6 +593,7 @@ function restoreTransferState(ship: ShipEntry, saved: SavedShipData): void {
 	}
 	ship.shipState = "transferring";
 	ship.transferTarget = saved.transferTarget;
+	ship.transferOrigin = saved.transferOrigin;
 	ship.transferStartTime = saved.transferStartTime ?? 0;
 	ship.transferTimeDays = saved.transferTimeDays ?? 0;
 	ship.transferFuelTotal = saved.transferFuelTotal ?? 0;
@@ -541,16 +623,23 @@ export function restoreShipState(
 
 function deepCopyColony(colony: ColonyState): ColonyState {
 	// Pre-personnel saves used abstract transfer requests and the old lab installation ID.
-	const { transferQueue: _legacyQueue, ...fields } = colony as ColonyState & {
+	const {
+		transferQueue: _legacyQueue,
+		flow: _transientFlow,
+		...fields
+	} = colony as ColonyState & {
 		transferQueue?: unknown;
 	};
 	return {
 		...fields,
 		academyTrack: colony.academyTrack ?? "science",
 		academyProgress: colony.academyProgress ?? 0,
+		instructorId: colony.instructorId ?? null,
+		instructorFocus: colony.instructorFocus ?? null,
 		governorId: colony.governorId ?? null,
 		governorPolicy: copyGovernorPolicy(colony.governorPolicy),
-		installations: { ...colony.installations, school: colony.installations.school ?? 0 },
+		installations: normalizeInstallations(colony.installations),
+		massDriverResource: colony.massDriverResource ?? null,
 		stockpile: {
 			fuelKg: colony.stockpile.fuelKg,
 			supplies: colony.stockpile.supplies,
@@ -559,13 +648,20 @@ function deepCopyColony(colony: ColonyState): ColonyState {
 		},
 		constructionProjects: (colony.constructionProjects ?? []).map((p) => ({
 			...p,
+			resourceCost: { ...p.resourceCost },
+			consumed: { ...p.consumed },
 			installationId: String(p.installationId) === "lab" ? "research-lab" : p.installationId,
 			owner: p.owner === "governor" ? "governor" : "player",
 		})),
-		productionProjects: (colony.productionProjects ?? []).map((p) => ({ ...p })),
+		productionProjects: (colony.productionProjects ?? []).map((p) => ({
+			...p,
+			resourceCost: { ...p.resourceCost },
+			consumed: { ...p.consumed },
+		})),
 		shipbuildProjects: (colony.shipbuildProjects ?? []).map((p) => ({
 			...p,
 			resourceCost: { ...p.resourceCost },
+			consumed: { ...p.consumed },
 		})),
 	};
 }
@@ -580,7 +676,16 @@ function copyGovernorPolicy(policy: ColonyState["governorPolicy"] | undefined) {
 	};
 }
 
+function copyLostShip(record: AppState["lostShips"][number]) {
+	return { ...record, passengerNames: [...record.passengerNames] };
+}
+
 function copyFleet(fleet: FleetState): FleetState {
+	const fanOutSurveys: FleetState["fanOutSurveys"] = fleet.fanOutSurveys && Object.create(null);
+	if (fanOutSurveys) {
+		for (const [name, survey] of Object.entries(fleet.fanOutSurveys ?? {}))
+			fanOutSurveys[name] = { ...survey };
+	}
 	return {
 		...fleet,
 		shipNames: [...fleet.shipNames],
@@ -588,6 +693,8 @@ function copyFleet(fleet: FleetState): FleetState {
 		participatingShips: [...fleet.participatingShips],
 		detachedShips: [...fleet.detachedShips],
 		diversionReasons: { ...fleet.diversionReasons },
+		surveyDoctrine: fleet.surveyDoctrine === "fan-out" ? "fan-out" : "together",
+		fanOutSurveys,
 	};
 }
 
@@ -598,6 +705,7 @@ function copyPersonnel<T extends PersonnelState>(person: T): T {
 		experience: person.experience ?? 0,
 		graduatedDay: person.graduatedDay ?? 0,
 		history: (person.history ?? []).slice(-PERSONNEL_HISTORY_LIMIT).map((event) => ({ ...event })),
+		serviceRecord: person.serviceRecord?.slice(-20).map((event) => ({ ...event })),
 	};
 }
 
@@ -628,12 +736,26 @@ function restorePersonnel(savedData: SavedStateData): void {
 	}
 }
 
+function restoreResearchProjects(savedData: SavedStateData): void {
+	for (const project of savedData.researchProjects ?? []) {
+		if (findResearch(project.techId)) state.researchProjects.set(project.techId, { ...project });
+	}
+	for (const scientist of state.scientists.values()) {
+		scientist.projectQueue = scientist.projectQueue.filter((id) => !!findResearch(id));
+		if (scientist.activeProjectTechId && !findResearch(scientist.activeProjectTechId)) {
+			scientist.activeProjectTechId = null;
+			scientist.assignedLabs = 0;
+		}
+	}
+}
+
 export function restoreColonyState(savedData: SavedStateData | null): void {
 	state.colonies.clear();
 	state.scientists.clear();
 	state.officers.clear();
 	state.administrators.clear();
 	state.fleets.clear();
+	state.lostShips = (savedData?.lostShips ?? []).map(copyLostShip);
 	state.personnelRngDraws = savedData?.personnelRngDraws ?? 0;
 	state.researchProjects.clear();
 	state.gameLog = [];
@@ -642,22 +764,64 @@ export function restoreColonyState(savedData: SavedStateData | null): void {
 		state.colonies.set(colony.bodyName, deepCopyColony(colony));
 	}
 	restorePersonnel(savedData);
-	for (const administrator of state.administrators.values()) {
-		const assigned = administrator.assignment?.bodyName;
-		const colony = assigned && state.colonies.get(assigned);
-		if (colony && administrator.colonyBodyName === assigned && !colony.governorId)
-			colony.governorId = administrator.id;
-	}
+	restoreGovernorAssignments();
+	restoreAcademyAssignments();
 	for (const fleet of savedData.fleets ?? []) state.fleets.set(fleet.id, copyFleet(fleet));
-	for (const project of savedData.researchProjects ?? []) {
-		state.researchProjects.set(project.techId, { ...project });
-	}
+	restoreResearchProjects(savedData);
 	state.gameLog = (savedData.gameLog ?? []).map((entry) => ({
 		...entry,
 		meta: entry.meta ? { ...entry.meta } : undefined,
 	}));
 	state.researchedTechs = new Set(savedData.researchedTechs ?? []);
 	restoreDesignState(savedData);
+}
+
+function restoreGovernorAssignments(): void {
+	for (const administrator of state.administrators.values()) {
+		const assigned = administrator.assignment?.bodyName;
+		const colony = assigned && state.colonies.get(assigned);
+		if (colony && administrator.colonyBodyName === assigned && !colony.governorId)
+			colony.governorId = administrator.id;
+	}
+}
+
+function restoreAcademyAssignments(): void {
+	for (const colony of state.colonies.values()) {
+		const officer = state.officers.get(colony.instructorId ?? "");
+		if (
+			colony.installations.academy > 0 &&
+			officer &&
+			!officer.deceased &&
+			officer.assignment?.kind === "academy" &&
+			officer.assignment.bodyName === colony.bodyName &&
+			officer.colonyBodyName === colony.bodyName
+		)
+			continue;
+		colony.instructorId = null;
+		colony.instructorFocus = null;
+	}
+	for (const officer of state.officers.values()) {
+		if (
+			officer.assignment?.kind === "academy" &&
+			state.colonies.get(officer.assignment.bodyName)?.instructorId !== officer.id
+		)
+			officer.assignment = null;
+	}
+}
+
+function restoreShipDesign(sd: NonNullable<SavedStateData["shipDesigns"]>[number]) {
+	return Object.freeze({
+		...sd,
+		familyId: sd.familyId ?? sd.id,
+		parentId: sd.parentId ?? null,
+		revision: sd.revision ?? 1,
+		hullMaterial: getHullMaterial(sd.hullMaterial).id,
+		operationalProfile: sd.operationalProfile
+			? Object.freeze({ ...sd.operationalProfile })
+			: deriveOperationalProfile(sd, state.engineDesigns.get(sd.engineDesignId)),
+		crewRequired: sd.crewRequired ?? sd.crewCapacity,
+		components: Object.freeze(sd.components.map((slot) => Object.freeze({ ...slot }))),
+	});
 }
 
 function restoreDesignState(savedData: SavedStateData): void {
@@ -667,17 +831,7 @@ function restoreDesignState(savedData: SavedStateData): void {
 	}
 	state.shipDesigns.clear();
 	for (const sd of savedData.shipDesigns ?? []) {
-		state.shipDesigns.set(
-			sd.id,
-			Object.freeze({
-				...sd,
-				familyId: sd.familyId ?? sd.id,
-				parentId: sd.parentId ?? null,
-				revision: sd.revision ?? 1,
-				crewRequired: sd.crewRequired ?? sd.crewCapacity,
-				components: Object.freeze(sd.components.map((slot) => Object.freeze({ ...slot }))),
-			}),
-		);
+		state.shipDesigns.set(sd.id, restoreShipDesign(sd));
 	}
 	state.missileDesigns.clear();
 	for (const md of savedData.missileDesigns ?? []) {

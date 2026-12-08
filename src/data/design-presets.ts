@@ -1,3 +1,4 @@
+import type { CommandCondition, CommandEntry, CommandType } from "../types";
 import type { ComponentCategory } from "./components";
 import type { DesignRole } from "./ship-designs";
 
@@ -11,6 +12,41 @@ export interface MissionPreset {
 		| { metric: "roundTrip"; warning: string }
 	)[];
 }
+
+function standingOrder(
+	id: string,
+	command: CommandType,
+	condition: CommandCondition,
+): CommandEntry {
+	return { id, command, condition, enabled: true, origin: "ship" };
+}
+
+const safetyOrders = (fuel: number, hull: number, morale: number) => [
+	standingOrder("fuel-check", "return-to-base", { type: "fuel-below", threshold: fuel }),
+	standingOrder("hull-check", "overhaul", { type: "hull-below", threshold: hull }),
+	standingOrder("morale-check", "shore-leave", { type: "morale-below", threshold: morale }),
+];
+const idleOrder = standingOrder("idle", "idle", { type: "always" });
+
+export const ROLE_STANDING_ORDERS: Readonly<Record<DesignRole, readonly CommandEntry[]>> = {
+	surveyor: [
+		...safetyOrders(35, 60, 50),
+		standingOrder("survey", "survey-nearest", { type: "always" }),
+	],
+	tanker: [
+		standingOrder("fuel-check", "return-to-base", { type: "fuel-below", threshold: 20 }),
+		standingOrder("tanker", "refuel-ship", { type: "always" }),
+	],
+	freighter: [...safetyOrders(20, 30, 40), idleOrder],
+	custom: [...safetyOrders(20, 30, 40), idleOrder],
+};
+
+export const ROLE_LAUNCH_GUIDANCE: Readonly<Record<DesignRole, string>> = {
+	surveyor: "Select ship to review autonomous survey orders.",
+	tanker: "Select ship to review refueling orders and its return reserve.",
+	freighter: "Select ship to assign a haul route or mission macro.",
+	custom: "Select ship to give it a mission or standing orders.",
+};
 
 const coreSystems = [
 	{ category: "bridge", count: 1 },

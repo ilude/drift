@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	computeColonyWorkforce,
+	computeProjectRpPerDay,
 	getAcademyTraining,
 	queueResearchProjectForScientist,
 	RESEARCH_DEFS,
@@ -11,12 +12,20 @@ import {
 import { incrementExperience, learnFromMalfunction } from "../core/commander";
 import { getHullWearAge, tickShipSimulation } from "../core/commands";
 import { rebuildEntityMaps } from "../core/entities";
+import {
+	addFleetShip,
+	assignFleetCaptain,
+	createFleet,
+	getFleetCaptainCandidates,
+} from "../core/fleets";
 import { GameClock } from "../core/game-clock";
 import { defaultGovernorPolicy } from "../core/governor";
 import {
+	assignAcademyInstructor,
 	assignAdministrator,
 	assignCaptain,
 	describeCommandCandidate,
+	getAcademyInstructor,
 	getAdministratorCandidates,
 	getAutoFillCaptain,
 	getCaptainCandidates,
@@ -43,7 +52,9 @@ import {
 	initiateTransfer,
 } from "../core/transfers";
 import { seededRandom } from "../core/utils";
+import { getSolSystem } from "../data/sol-data";
 import type { AcademyTrack, ColonyState, PlanetEntry, ShipEntry } from "../types";
+import { projectSnapshotFromActive } from "../ui/research-viewer";
 
 function makeColony(bodyName: string): ColonyState {
 	return {
@@ -64,10 +75,14 @@ function makeColony(bodyName: string): ColonyState {
 			automatedMine: 0,
 			massDriver: 0,
 			fuelRefinery: 0,
+			hydroponics: 0,
 		},
 		stockpile: { fuelKg: 0, supplies: 1_000_000_000, resources: {}, flatPacked: {} },
 		massDriverTarget: null,
+		massDriverResource: null,
 		academyProgress: 0,
+		instructorId: null,
+		instructorFocus: null,
 		governorId: null,
 		governorPolicy: defaultGovernorPolicy(),
 		academyTrack: "science",
@@ -177,7 +192,7 @@ describe("education and training", () => {
 		expect(computeColonyWorkforce(colony).usedWorkers - workers).toBe(50_000);
 		const supplies = colony.stockpile.supplies;
 		tickColony(colony, 1);
-		expect(supplies - colony.stockpile.supplies - colony.population * 0.001).toBe(50);
+		expect(supplies - colony.stockpile.supplies).toBe(50);
 		const graduateWithSchools = (schools: number) => {
 			state.masterRng = seededRandom(350);
 			colony.installations.school = schools;
@@ -236,6 +251,114 @@ describe("education and training", () => {
 		colony.stockpile.supplies = supplies;
 		for (let i = 0; i < 100; i++) tickColony(colony, 1);
 		expect(colony.academyProgress).toBeCloseTo(largeTick, 12);
+	});
+});
+
+describe("harsh-world specialists and instructors", () => {
+	it("trains slower with extra supplies but graduates higher-skilled Hardened officers", () => {
+		const comfortable = earth();
+		const harsh = makeColony("Salusa Secundus");
+		harsh.habitability = 0.35;
+		state.colonies.set(harsh.bodyName, harsh);
+		state.masterRng = () => 0.5;
+		setAcademyTrack(comfortable, "naval");
+		setAcademyTrack(harsh, "naval");
+		const training = getAcademyTraining(harsh);
+		expect(training.harsh).toMatchObject({ rate: 0.75, skill: 0.08 });
+		expect(training.harsh.extraSuppliesPerAcademy).toBeGreaterThan(0);
+		tickColonies(100);
+		expect(comfortable.academyProgress).toBeCloseTo(0.1);
+		expect(harsh.academyProgress).toBeCloseTo(0.075);
+		comfortable.academyProgress = harsh.academyProgress = 0.99;
+		tickColonies(20);
+		const [earthGrad, harshGrad] = state.officers.values();
+		expect(earthGrad.traits).not.toContain("Hardened");
+		expect(harshGrad.traits).toContain("Hardened");
+		expect(harshGrad.skills.leadership - earthGrad.skills.leadership).toBeCloseTo(0.08);
+	});
+
+	it("reserves an exclusive instructor billet and teaches the chosen focus at Naval graduation", () => {
+		const colony = earth();
+		const { commodore, officer } = starters();
+		const ship = makeShip("Explorer");
+		state.bodyMeshes.push(ship);
+		rebuildEntityMaps();
+		const fleet = createFleet("Training Fleet");
+		if (!fleet) throw new Error("No fleet");
+		addFleetShip(fleet, ship);
+		expect(assignCaptain(ship, officer.id)).toBe(true);
+		expect(assignAcademyInstructor(colony, officer.id)).toBe(false);
+		expect(assignAcademyInstructor(colony, commodore.id)).toBe(true);
+		expect(getAcademyInstructor(colony)).toBe(commodore);
+		expect(colony.instructorFocus).toBe("leadership");
+		expect(getCaptainCandidates(ship, true)).not.toContain(commodore);
+		expect(getFleetCaptainCandidates(fleet, true)).not.toContain(commodore);
+		expect(assignCaptain(ship, commodore.id, true)).toBe(false);
+		expect(assignFleetCaptain(fleet, commodore.id, true)).toBe(false);
+		expect(assignAcademyInstructor(colony, commodore.id, "engineering")).toBe(true);
+		setAcademyTrack(colony, "naval");
+		state.masterRng = () => 0.5;
+		colony.academyProgress = 0.99;
+		tickColony(colony, 20);
+		const grad = [...state.officers.values()].at(-1);
+		expect(grad?.skills.engineering).toBeCloseTo(0.125 + 0.3 * commodore.skills.engineering);
+		expect(grad?.skills.leadership).toBeCloseTo(0.125);
+		expect(grad?.history.map(({ text }) => text)).toContain(
+			`Trained under ${commodore.name} (engineering)`,
+		);
+		expect(assignAcademyInstructor(colony, null)).toBe(true);
+		expect(commodore.assignment).toBeNull();
+		expect(assignFleetCaptain(fleet, commodore.id)).toBe(true);
+	});
+
+	it("moves command between local ships or fleets without leaving an officer assigned twice", () => {
+		const { commodore } = starters();
+		const origin = makeShip("Origin");
+		const target = makeShip("Target");
+		state.bodyMeshes.push(origin, target);
+		rebuildEntityMaps();
+		const fleet = createFleet("Fleet Exchange");
+		if (!fleet) throw new Error("No fleet");
+		addFleetShip(fleet, target);
+		expect(assignCaptain(origin, commodore.id)).toBe(true);
+		expect(getFleetCaptainCandidates(fleet, true)).toContain(commodore);
+		expect(assignFleetCaptain(fleet, commodore.id, true)).toBe(true);
+		expect(origin.captainId).toBeNull();
+		expect(assignCaptain(target, commodore.id, true)).toBe(true);
+		expect(fleet.captainId).toBeNull();
+		expect(commodore.assignment).toEqual({ kind: "ship", shipName: "Target" });
+	});
+
+	it("uses the same cryo project rate and scientist synergy in the sim and Research Viewer", () => {
+		const jupiter = getSolSystem().bodies.find(({ name }) => name === "Jupiter");
+		const europa = jupiter?.moons.find(({ name }) => name === "Europa");
+		if (!jupiter || !europa) throw new Error("Missing Europa");
+		const parent = { ...makeBody(jupiter.name, 50), data: jupiter };
+		state.bodyMeshes.push(parent, {
+			...makeBody(europa.name, 51),
+			data: { ...europa, type: "Moon", moons: [] },
+			isMoon: true,
+			parentMesh: parent.mesh,
+		});
+		rebuildEntityMaps();
+		const colony = makeColony("Europa");
+		colony.habitability = 0.35;
+		state.colonies.set(colony.bodyName, colony);
+		seedPersonnel(colony.bodyName, 1, false);
+		const [scientist] = state.scientists.values();
+		scientist.primaryCategory = "industry";
+		scientist.categoryBonuses = {};
+		expect(queueResearchProjectForScientist(scientist.id, "survey-automation", 1).ok).toBe(true);
+		const project = state.researchProjects.get("survey-automation");
+		if (!project) throw new Error("No active project");
+		const base = computeProjectRpPerDay(colony, project);
+		expect(base).toBeCloseTo(5 * 1.3 * 1.25);
+		scientist.primaryCategory = "survey";
+		const rpPerDay = computeProjectRpPerDay(colony, project);
+		expect(rpPerDay).toBeCloseTo(base * 1.2);
+		expect(projectSnapshotFromActive(project).rpPerDay).toBeCloseTo(rpPerDay);
+		tickColony(colony, 1);
+		expect(project.progressRp).toBeCloseTo(rpPerDay);
 	});
 });
 

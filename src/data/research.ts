@@ -50,7 +50,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.35,
 		description:
 			"Statistical modelling of geological strata lets survey crews target deposits proactively.",
-		effectText: "Research prerequisite for Deep Scan Array. No direct fleet bonus.",
+		effectText: "Wide-area scanning and neural survey interpretation.",
 		prerequisites: ["advanced-telemetry"],
 	},
 	{
@@ -60,7 +60,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 1000,
 		difficulty: 1.5,
 		description: "Penetrating gravimetric sensors capable of mapping deep subsurface structure.",
-		effectText: "Mountable: Deep Scan Array (deep deposits, 1.75× scan speed).",
+		effectText: "Mountable: Deep Scan Array (deep deposits, 0.8× scan speed).",
 		prerequisites: ["predictive-analysis"],
 	},
 	// --- Industry ---
@@ -92,8 +92,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.45,
 		description:
 			"High-temperature alloy processing and vacuum casting unlock superior structural materials.",
-		effectText:
-			"Research prerequisite for Nano-Manufacturing. Light armor is reserved for future gameplay.",
+		effectText: "Titanium hulls and light shielding.",
 		prerequisites: ["fabrication-methods"],
 	},
 	{
@@ -103,7 +102,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 1000,
 		difficulty: 1.6,
 		description: "Molecular-scale assembly lines produce components with near-zero tolerance error.",
-		effectText: "Heavy armor is reserved for future gameplay. No direct empire-wide bonus.",
+		effectText: "Caritene hulls, heavy shielding, and self-repairing skins.",
 		prerequisites: ["advanced-metallurgy"],
 	},
 	// --- Logistics ---
@@ -125,7 +124,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.35,
 		description:
 			"Inventory forecasting and route compression reduce waste across the logistics chain.",
-		effectText: "Mountable: Large Fuel Tank.",
+		effectText: "Large and cryogenic fuel tanks.",
 		prerequisites: ["maintenance-doctrine"],
 	},
 	{
@@ -135,7 +134,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 500,
 		difficulty: 1.4,
 		description: "Multi-ship resupply coordination and underway replenishment protocols.",
-		effectText: "Mountable: Massive Fuel Tank.",
+		effectText: "Massive fuel tanks and faster ship-to-ship replenishment.",
 		prerequisites: ["supply-optimization"],
 	},
 	{
@@ -145,7 +144,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 1000,
 		difficulty: 1.5,
 		description: "Modular ship architecture and pre-staged component bundles cut major refit time.",
-		effectText: "Mountable: Full Maintenance Bay.",
+		effectText: "Full maintenance bays; cuts major refit time by 40%.",
 		prerequisites: ["fleet-logistics"],
 	},
 	// --- Research ---
@@ -166,7 +165,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 250,
 		difficulty: 1.4,
 		description: "Unified mathematical framework for passive and active sensor interpretation.",
-		effectText: "Research prerequisite for Applied Physics. No direct empire-wide bonus.",
+		effectText: "Fast low-power cryogenic survey optics.",
 		prerequisites: ["lab-instrumentation"],
 	},
 	{
@@ -177,7 +176,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.45,
 		description:
 			"Practical derivations from theoretical physics yield breakthroughs in materials and propulsion.",
-		effectText: "Research prerequisite for Unified Field Theory. No direct empire-wide bonus.",
+		effectText: "Thorium breeders and navigation, diagnostic, and positronic systems.",
 		prerequisites: ["sensor-theory"],
 	},
 	{
@@ -188,7 +187,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.6,
 		description:
 			"A coherent model of fundamental forces enables a new generation of energy and propulsion systems.",
-		effectText: "Theoretical research. No direct empire-wide bonus.",
+		effectText: "Superconducting fusion and inertial compensation.",
 		prerequisites: ["applied-physics"],
 	},
 	// --- Biology ---
@@ -200,7 +199,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.15,
 		description:
 			"Closed-cycle nutrient delivery and growth lighting for food production in any environment.",
-		effectText: "Unlocks hydroponics installation. Colony food production enables population growth.",
+		effectText: "Build or flat-pack Hydroponics: 600 strategic supplies/day at full staffing.",
 		prerequisites: [],
 	},
 	{
@@ -210,7 +209,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 250,
 		difficulty: 1.3,
 		description: "Targeted gene therapies and population health monitoring improve colony longevity.",
-		effectText: "Research prerequisite for Xenobiology. No direct empire-wide bonus.",
+		effectText: "Waives microgravity penalties and extends crew deployment by 25%.",
 		prerequisites: ["basic-hydroponics"],
 	},
 	{
@@ -221,7 +220,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.3,
 		description:
 			"Atmospheric recycling and water reclamation reduce crew supply requirements on long deployments.",
-		effectText: "Mountable: Large Crew Quarters.",
+		effectText: "Halves environmental supply-upkeep surcharges. Mountable: Large Crew Quarters.",
 		prerequisites: ["basic-hydroponics"],
 	},
 	{
@@ -232,20 +231,58 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		difficulty: 1.45,
 		description:
 			"Study of non-terrestrial biochemistry and atmospheric chemistry enables biosphere classification.",
-		effectText: "Research prerequisite for Terraforming. No direct fleet bonus.",
+		effectText: "Increases habitability on moons and dwarf planets by 0.1.",
 		prerequisites: ["genetic-medicine", "closed-cycle-life-support"],
 	},
 	{
-		id: "terraforming",
-		name: "Terraforming",
+		id: "radioisotope-power",
+		name: "Radioisotope Power",
+		category: "propulsion",
+		rpCost: 180,
+		difficulty: 1.2,
+		description: "Long-lived decay heat provides power without consuming ship fuel.",
+		effectText: "Long-lived decay heat provides power without consuming ship fuel.",
+		prerequisites: [],
+	},
+	{
+		id: "basic-automation",
+		name: "Basic Automation",
+		category: "research",
+		rpCost: 240,
+		difficulty: 1.25,
+		description: "Automation assists scientists and replaces repetitive shipboard work.",
+		effectText: "Automation assists scientists and replaces repetitive shipboard work.",
+		prerequisites: ["lab-instrumentation"],
+	},
+	{
+		id: "ship-ai",
+		name: "Ship AI",
+		category: "research",
+		rpCost: 1450,
+		difficulty: 1.65,
+		description: "An autonomous core replaces all shipboard operators.",
+		effectText: "An autonomous core replaces all shipboard operators.",
+		prerequisites: ["basic-automation", "applied-physics"],
+	},
+	{
+		id: "crew-hibernation",
+		name: "Crew Hibernation",
 		category: "biology",
-		rpCost: 1000,
-		difficulty: 1.6,
-		description:
-			"Long-duration atmospheric seeding, ice delivery, and microorganism introduction can transform a hostile world over decades.",
-		effectText:
-			"Terraforming projects are reserved for future gameplay. No direct empire-wide bonus.",
-		prerequisites: ["xenobiology"],
+		rpCost: 650,
+		difficulty: 1.4,
+		description: "Long voyages no longer count against the sleeping crew’s deployment.",
+		effectText: "Long voyages no longer count against the sleeping crew’s deployment.",
+		prerequisites: ["genetic-medicine", "closed-cycle-life-support"],
+	},
+	{
+		id: "miniaturization",
+		name: "Miniaturization",
+		category: "industry",
+		rpCost: 650,
+		difficulty: 1.45,
+		description: "Dense shipbuilding substitutes Palladium for bulk metal and yard work for mass.",
+		effectText: "Dense shipbuilding substitutes Palladium for bulk metal and yard work for mass.",
+		prerequisites: ["fabrication-methods"],
 	},
 	// --- Propulsion & Power ---
 	{
@@ -255,7 +292,7 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 240,
 		difficulty: 1.25,
 		description: "Efficient reactor cooling allows lighter power plants.",
-		effectText: "Mountable: Compact Fission Reactor (16 MW, 2 kg fuel/day).",
+		effectText: "Mountable: Compact Fission Reactor (12 MW, 8 kg fuel/day).",
 		prerequisites: [],
 	},
 	{
@@ -265,7 +302,8 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		rpCost: 850,
 		difficulty: 1.5,
 		description: "Confined fusion delivers high electrical output for large ships.",
-		effectText: "Mountable: Fusion Power Plant (64 MW, 5 kg fuel/day).",
+		effectText:
+			"Removes weak-sunlight industry and refining penalties. Mountable: Fusion Power Plant (64 MW, 6 kg fuel/day).",
 		prerequisites: ["compact-fission"],
 	},
 	{
@@ -395,6 +433,44 @@ export const RESEARCH_DEFS: ResearchDefinition[] = [
 		prerequisites: ["am-beam-drive", "gravity-drive"],
 	},
 ];
+
+// Numeric and boolean effects are read by the simulation; labels project the same rules in the tech tree.
+export const TECH_EFFECTS = {
+	"survey-automation": { label: "+15% survey speed", survey: 1.15 },
+	"mining-drills": { label: "+25% mine output", mining: 1.25 },
+	"fabrication-methods": { label: "+25% construction BP", construction: 1.25 },
+	"maintenance-doctrine": { label: "+15% repair and refuel quality", repair: 1.15, refuel: 1.15 },
+	"lab-instrumentation": { label: "+20% research output per lab", research: 1.2 },
+	"basic-automation": { label: "Enables AI-assisted research", aiResearch: true },
+	"genetic-medicine": {
+		label: "+25% crew deployment; waives microgravity penalties",
+		deployment: 1.25,
+		microgravityWaiver: true,
+	},
+	xenobiology: { label: "+0.1 habitability on moons and dwarf planets", habitability: 0.1 },
+	"closed-cycle-life-support": {
+		label: "Halves environmental supply upkeep surcharges",
+		supplySurcharge: 0.5,
+	},
+	"fusion-power": {
+		label: "Removes weak-sunlight industry and refining penalties",
+		dimIndustryWaiver: true,
+	},
+	"rapid-refit": { label: "−40% major refit time", refitTime: 0.6 },
+} as const;
+
+export type EmpireTech = keyof typeof TECH_EFFECTS;
+
+export function hasEmpireEffect<K extends EmpireTech>(
+	techs: ReadonlySet<string> | undefined,
+	id: K,
+): (typeof TECH_EFFECTS)[K] | undefined {
+	return techs?.has(id) ? TECH_EFFECTS[id] : undefined;
+}
+
+export function crewDeploymentDays(crew: number, base: number, techs: ReadonlySet<string>): number {
+	return crew === 0 ? 0 : base * (hasEmpireEffect(techs, "genetic-medicine")?.deployment ?? 1);
+}
 
 export function findResearch(techId: string | null): ResearchDefinition | undefined {
 	return RESEARCH_DEFS.find((entry) => entry.id === techId);

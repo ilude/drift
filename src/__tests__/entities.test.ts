@@ -10,6 +10,7 @@ import {
 	rebuildEntityMaps,
 	resolveEntity,
 } from "../core/entities";
+import { resolveNotificationTarget } from "../core/notifications";
 import { state } from "../core/state";
 import type { AsteroidBeltEntry, BodyEntry } from "../types";
 
@@ -94,6 +95,20 @@ describe("rebuildEntityMaps", () => {
 		const [, foundAsteroid] = findAsteroidEntity("MB-0001");
 		expect(foundAsteroid).toBe(false);
 	});
+});
+
+it("resolves notification navigation to the ship, asteroid, or body named by the alert", () => {
+	const ship = mockBody("Scout", "Ship", { isShip: true });
+	const body = mockBody("Mars", "Planet");
+	const belt = mockBeltEntry(["MB-0001"]);
+	state.bodyMeshes = [ship, body];
+	state.asteroidBelts = [belt];
+	rebuildEntityMaps();
+	expect(resolveNotificationTarget({ shipName: "Scout", bodyName: "Mars" })?.bodyEntry).toBe(ship);
+	expect(resolveNotificationTarget({ asteroidName: "MB-0001" })?.asteroidHit?.asteroid).toBe(
+		belt.asteroids[0],
+	);
+	expect(resolveNotificationTarget({ bodyName: "Mars" })?.bodyEntry).toBe(body);
 });
 
 describe("resolveEntity", () => {

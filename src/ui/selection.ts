@@ -1,20 +1,34 @@
 import * as THREE from "three";
 import { getCargoWeightKg } from "../core/cargo";
-import { computeColonyWorkforce, getColony } from "../core/colonies";
-import { getHullWearAge, hullCeiling } from "../core/commands";
+import {
+	canPlanOutpost,
+	computeColonyWorkforce,
+	getColony,
+	hasStockpile,
+	projectAutomatedMine,
+} from "../core/colonies";
+import { getShipHullCeiling } from "../core/commands";
 import { findShip, findStar } from "../core/entities";
 import { currentFleetOrder } from "../core/fleets";
 import {
 	assignCaptain,
 	describeCommandCandidate,
+	describeCommandOrigin,
 	getAutoFillCaptain,
 	getCaptainCandidates,
 	getOfficerCautionLabel,
 	getPersonnelPort,
 } from "../core/personnel";
-import { getShipFleet, resolveAssignedCaptain } from "../core/ship-utils";
+import {
+	getCrewDaysAway,
+	getShipFleet,
+	resolveAssignedCaptain,
+	shipUsesCrewMorale,
+} from "../core/ship-utils";
+import { getSiteProfile } from "../core/site-profiles";
 import { MAX_CLICK_DIST, simTimeToDate, state } from "../core/state";
 import { getResourceDef } from "../data/resources";
+import { formatMass } from "../math/ship-design-calc";
 import { ENGINE_TYPES } from "../math/ship-physics";
 import { easeOutCubic } from "../math/visual";
 import { COMET_ORBIT_OPACITY, COMET_ORBIT_SELECTED_OPACITY } from "../rendering/rendering";
@@ -30,7 +44,7 @@ import type {
 } from "../types";
 import { isCometEntry, isPlanetEntry, isShipEntry, isSurveyable } from "../types";
 import { refreshColonyInstitutions, renderColonyPanel } from "./colony-panel";
-import { renderCommandTree } from "./commands";
+import { refreshMissionOrders, renderCommandTree } from "./commands";
 import { fleetOrderLabel, openFleetPanel } from "./fleet-panel";
 import { pushBodySelected } from "./resource-viewer";
 
@@ -60,6 +74,7 @@ function formatOrbitingAction(action: import("../types").ShipAction): string {
 
 /** Format a ship's current action as display text. Single source of truth for action display. */
 export function formatShipAction(entry: import("../types").ShipEntry): string {
+	if (entry.status) return entry.status === "derelict" ? "Derelict" : "Lost in transit";
 	if (entry.shipState === "transferring") {
 		return `In transit to ${entry.transferTarget}`;
 	}
@@ -144,7 +159,7 @@ function getFreeSlot(): HTMLElement | null {
 }
 
 function buildPinnedBodyHTML(entry: ShipEntry): string {
-	const ceiling = hullCeiling(getHullWearAge(entry), entry.maintenance.lastRefitAge);
+	const ceiling = getShipHullCeiling(entry);
 	const hullCurrent = Math.round(entry.maintenance.hullIntegrity);
 	const hullCap = Math.round(ceiling);
 	const hullText = hullCap < 100 ? `${hullCurrent}% / ${hullCap}%` : `${hullCurrent}%`;
@@ -167,7 +182,10 @@ function buildPinnedBodyHTML(entry: ShipEntry): string {
 		...(duration ? ([["Duration", duration]] as [string, string][]) : []),
 		["Fuel", `${fuelPct}%`],
 		["Hull", `<span style="color:${hullColor}">${hullText}</span>`],
-		["Morale", `<span style="color:${moraleColor}">${morale}%</span>`],
+		[
+			"Morale",
+			shipUsesCrewMorale(entry) ? `<span style="color:${moraleColor}">${morale}%</span>` : "N/A",
+		],
 		["Supplies", `${Math.round(entry.maintenance.supplies)}/${entry.maintenance.maxSupplies}`],
 		...cargoRow,
 	];
@@ -337,6 +355,7 @@ const SHIP_ROW_IDS = [
 	"info-age-row",
 	"info-keel-row",
 	"info-supplies-row",
+	"info-burn-mode",
 	"info-action-row",
 	"info-duration-row",
 ];
@@ -392,7 +411,7 @@ function updateBodyInfoTitle(entry: BodyEntry): void {
 }
 
 function updateHullAndAge(entry: ShipEntry): void {
-	const ceiling = hullCeiling(getHullWearAge(entry), entry.maintenance.lastRefitAge);
+	const ceiling = getShipHullCeiling(entry);
 	const hullEl = document.getElementById("info-hull-value");
 	if (hullEl) {
 		const current = Math.round(entry.maintenance.hullIntegrity);
@@ -431,7 +450,9 @@ function describeCaptain(captain: OfficerState | undefined): string[] {
 			.filter(([bonus]) => bonus > 0)
 			.map(([bonus, sign, label]) => `${sign}${Math.round(bonus * 100)}% ${label}`),
 		getOfficerCautionLabel(captain.caution),
-		...captain.traits.filter((trait) => !["Cautious", "Bold", "Measured"].includes(trait)),
+		...captain.traits
+			.filter((trait) => !["Cautious", "Bold", "Measured"].includes(trait))
+			.map((trait) => (trait === "Hardened" ? "Hardened · +25% deployment endurance" : trait)),
 	];
 }
 
@@ -468,7 +489,7 @@ function describeCaptainAvailability(
 	canRecruit: boolean,
 ): string {
 	if (!atPort) return ship.shipState === "transferring" ? "In transit" : "Away from port";
-	return canRecruit ? "" : "No idle local officers";
+	return canRecruit ? "" : "No available local officers";
 }
 
 function attachCaptainControls(
@@ -479,7 +500,7 @@ function attachCaptainControls(
 	select.onchange = () => {
 		const [ship] = findShip(name);
 		if (!ship) return;
-		assignCaptain(ship, select.value || null);
+		assignCaptain(ship, select.value || null, true);
 		refreshCaptainRow(ship, true);
 	};
 	auto.onclick = () => {
@@ -502,19 +523,23 @@ function refreshCaptainRow(ship: ShipEntry, force = false): void {
 	if (!select || !auto || !effects || !passengers) return;
 	const captain = resolveAssignedCaptain(ship);
 	const port = getPersonnelPort(ship);
-	const candidates = getCaptainCandidates(ship);
+	const candidates = getCaptainCandidates(ship, true);
 	const choices = captain ? [captain, ...candidates] : candidates;
-	const key = JSON.stringify(choices.map((person) => [person.id, describeCommandCandidate(person)]));
+	const label = (person: OfficerState) =>
+		person === captain
+			? describeCommandCandidate(person)
+			: `${person.name} · Ship gains ${describeCaptain(person).slice(0, 2).join(", ")} · ${describeCommandOrigin(person)}`;
+	const key = JSON.stringify(choices.map((person) => [person.id, label(person)]));
 	if (force || select.dataset.choices !== key) {
 		select.replaceChildren(
 			new Option("Vacant", ""),
-			...choices.map((person) => new Option(describeCommandCandidate(person), person.id)),
+			...choices.map((person) => new Option(label(person), person.id)),
 		);
 		select.dataset.choices = key;
 	}
 	select.value = captain?.id ?? "";
 	select.disabled = !port || ship.maintenance.hullIntegrity <= 0;
-	auto.disabled = select.disabled || !!captain || candidates.length === 0;
+	auto.disabled = select.disabled || !!captain || !getAutoFillCaptain(ship);
 	const messages = describeCaptain(captain);
 	const availability = describeCaptainAvailability(ship, !!port, !!captain || candidates.length > 0);
 	if (availability) messages.push(availability);
@@ -559,6 +584,7 @@ function showShipPanel(entry: ShipEntry): void {
 		cmdContainer.classList.remove("hidden");
 		renderCommandTree(entry, cmdContainer);
 	}
+	renderBurnMode(entry);
 
 	const engine = ENGINE_TYPES.find((e) => e.id === entry.engineId);
 	const engineValueEl = document.getElementById("ship-engine-value");
@@ -569,11 +595,10 @@ function showShipPanel(entry: ShipEntry): void {
 	const crewValueEl = document.getElementById("info-crew-value");
 	if (crewValueEl) crewValueEl.textContent = `${entry.crew.count} crew`;
 
-	setColoredPct("info-morale-value", Math.round(entry.crew.morale));
+	updateShipMorale(entry);
 
 	const leaveValueEl = document.getElementById("info-leave-value");
-	if (leaveValueEl)
-		leaveValueEl.textContent = `${Math.round(state.simTime.days - entry.crew.lastShoreLeave)}d`;
+	if (leaveValueEl) leaveValueEl.textContent = crewAwayText(entry);
 
 	updateHullAndAge(entry);
 
@@ -587,6 +612,28 @@ function showShipPanel(entry: ShipEntry): void {
 
 	const durationValueEl = document.getElementById("info-duration-value");
 	if (durationValueEl) durationValueEl.textContent = formatShipDuration(entry);
+}
+
+function renderBurnMode(ship: ShipEntry): void {
+	const container = document.getElementById("info-burn-mode");
+	if (!container) return;
+	container.replaceChildren();
+	container.classList.toggle("hidden", !!ship.status);
+	if (ship.status) return;
+	const label = document.createElement("label");
+	label.textContent = "Burn Mode: ";
+	const select = document.createElement("select");
+	select.append(new Option("Cruise", "cruise"), new Option("Sprint", "sprint"));
+	select.value = ship.burnMode ?? "cruise";
+	select.onchange = () => {
+		if (!ship.status) ship.burnMode = select.value === "sprint" ? "sprint" : "cruise";
+	};
+	label.append(select);
+	const note = document.createElement("div");
+	note.textContent =
+		"Sprint: faster transfers, higher hull wear when above cruise. Applies to the next leg.";
+	label.append(note);
+	container.prepend(label);
 }
 
 function hideShipPanel(): void {
@@ -622,7 +669,7 @@ function buildDepositRow(deposit: ResourceDeposit): HTMLElement | null {
 		"flex:1;color:#cccccc;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
 
 	const qtyEl = document.createElement("span");
-	qtyEl.textContent = `${deposit.quantity.toLocaleString()}t`;
+	qtyEl.textContent = formatMass(deposit.quantity);
 	qtyEl.style.cssText = "color:#aaaaaa;white-space:nowrap;";
 
 	const barEl = document.createElement("span");
@@ -661,19 +708,77 @@ function updateResourcePanel(entry: BodyEntry): void {
 
 	resourcesList.innerHTML = "";
 
-	const visibleDeposits = entry.survey.deposits.slice().sort((a, b) => b.quantity - a.quantity);
+	const visibleDeposits = entry.survey.deposits
+		.filter((deposit) => deposit.minSurveyLevel <= entry.survey.surveyLevel && deposit.quantity > 0)
+		.sort((a, b) => b.quantity - a.quantity);
 
 	for (const deposit of visibleDeposits) {
 		const row = buildDepositRow(deposit);
 		if (row) resourcesList.appendChild(row);
 	}
 
-	const miningValue = classifyMiningValue(entry.survey.deposits, 3);
+	const miningValue = classifyMiningValue(visibleDeposits, entry.survey.surveyLevel);
 	const scoreRow = document.createElement("div");
 	scoreRow.style.cssText =
 		"padding:4px 0 2px;font-size:11px;border-top:1px solid #333;margin-top:2px;";
 	scoreRow.innerHTML = `Mining Value: <span style="color:${miningValue.color}">${miningValue.label}</span>`;
 	resourcesList.appendChild(scoreRow);
+	if (canPlanOutpost(entry) && !hasStockpile(entry.data.name))
+		renderOutpostPlan(entry, resourcesList);
+}
+
+function renderOutpostPlan(entry: BodyEntry, container: HTMLElement): void {
+	const plan = document.createElement("div");
+	plan.className = "colony-stockpile";
+	const heading = document.createElement("div");
+	heading.className = "colony-subheader";
+	heading.textContent = "Plan Outpost";
+	const requirements = document.createElement("div");
+	requirements.textContent =
+		"Needs 1 Outpost Kit + Automated Mines. Use Deploy Outpost in a freighter’s Mission Orders.";
+	plan.append(heading, requirements);
+	const deposits = projectAutomatedMine(entry);
+	if (!deposits.length) plan.append("No revealed, unmined ore at this survey depth.");
+	for (const { id, rate, remaining } of deposits) {
+		const row = document.createElement("div");
+		row.textContent = `${getResourceDef(id)?.name ?? id}: ${formatMass(remaining)} · ${formatMass(Number(rate.toFixed(1)))}/day per automated mine`;
+		plan.appendChild(row);
+	}
+	container.appendChild(plan);
+}
+
+let lastRenderedSite: ReturnType<typeof getSiteProfile> | undefined;
+
+function renderSiteProfile(entry: BodyEntry | null): void {
+	const section = document.getElementById("info-site-profile");
+	if (!section) return;
+	if (!entry || !isPlanetEntry(entry) || entry.data.type === "Star") {
+		section.classList.add("hidden");
+		return;
+	}
+	section.classList.remove("hidden");
+	const site = getSiteProfile(entry);
+	if (lastRenderedSite === site && section.childElementCount > 0) return;
+	lastRenderedSite = site;
+	const heading = document.createElement("div");
+	heading.className = "colony-subheader";
+	heading.textContent = "Site Profile";
+	const lines = site.tags.map(({ label, effect }) => {
+		const line = document.createElement("div");
+		const tag = document.createElement("strong");
+		tag.textContent = label;
+		line.append(tag, ` · ${effect}`);
+		return line;
+	});
+	const details = document.createElement("details");
+	details.className = "colony-help";
+	const summary = document.createElement("summary");
+	summary.textContent = "Physical data";
+	details.append(
+		summary,
+		`S ${site.insolation.toFixed(2)} · g ${site.surfaceGravityG.toFixed(2)} · v_esc ${site.escapeVelocityKmS.toFixed(2)} km/s · T_eq ${Math.round(site.equilibriumTempK)} K`,
+	);
+	section.replaceChildren(heading, ...lines, details);
 }
 
 export function selectBody(entry: BodyEntry): void {
@@ -687,6 +792,7 @@ export function selectBody(entry: BodyEntry): void {
 	animateCameraTo(entry, getZoomDistance(entry.data.type, entry.isMoon));
 
 	updateBodyInfoTitle(entry);
+	renderSiteProfile(entry);
 
 	if (isShipEntry(entry)) {
 		showShipPanel(entry);
@@ -700,7 +806,7 @@ export function selectBody(entry: BodyEntry): void {
 	}
 }
 
-function selectAsteroid(hit: {
+export function selectAsteroid(hit: {
 	belt: AsteroidBeltData;
 	asteroid: AsteroidInfo;
 	index: number;
@@ -713,6 +819,9 @@ function selectAsteroid(hit: {
 		el.classList.remove("selected");
 	});
 
+	hideShipPanel();
+	renderSiteProfile(null);
+	document.getElementById("info-colony-section")?.classList.add("hidden");
 	const { belt, asteroid } = hit;
 	const panel: HTMLElement | null = document.getElementById("info-panel");
 	panel?.classList.remove("hidden");
@@ -752,14 +861,33 @@ export function updateFollow(dt = 0.033): void {
 	}
 }
 
+function updateShipMorale(entry: ShipEntry): void {
+	if (shipUsesCrewMorale(entry)) {
+		setColoredPct("info-morale-value", Math.round(entry.crew.morale));
+		return;
+	}
+	const value = document.getElementById("info-morale-value");
+	if (value) {
+		value.textContent = "N/A";
+		value.style.color = "";
+	}
+}
+
+function crewAwayText(entry: ShipEntry): string {
+	return shipUsesCrewMorale(entry)
+		? `${Math.round(getCrewDaysAway(entry, state.simTime.days))}d`
+		: "N/A";
+}
+
 function updateShipStatus(entry: ShipEntry): void {
+	const commandTree = document.getElementById("command-tree-container");
+	if (commandTree) refreshMissionOrders(entry, commandTree);
 	refreshCaptainRow(entry);
 	refreshShipFleet(entry);
-	setColoredPct("info-morale-value", Math.round(entry.crew.morale));
+	updateShipMorale(entry);
 
 	const leaveEl = document.getElementById("info-leave-value");
-	if (leaveEl)
-		leaveEl.textContent = `${Math.round(state.simTime.days - entry.crew.lastShoreLeave)}d`;
+	if (leaveEl) leaveEl.textContent = crewAwayText(entry);
 
 	updateHullAndAge(entry);
 
@@ -788,8 +916,16 @@ export function updateSelectedBody(): void {
 	if (isShipEntry(state.selectedBody)) {
 		updateShipStatus(state.selectedBody);
 	} else if (isPlanetEntry(state.selectedBody)) {
+		renderSiteProfile(state.selectedBody);
 		const colony = state.colonies.get(state.selectedBody.data.name);
-		if (colony) refreshColonyInstitutions(colony);
+		const panel = document.getElementById("info-colony-section");
+		if (
+			colony &&
+			(panel?.classList.contains("hidden") || panel?.dataset.staffed !== String(colony.population > 0))
+		) {
+			updateResourcePanel(state.selectedBody);
+			renderColonyPanel(state.selectedBody);
+		} else if (colony) refreshColonyInstitutions(colony);
 	}
 }
 

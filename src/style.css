@@ -1071,6 +1071,12 @@ body {
 .notif-icon {
 	margin-right: 4px;
 }
+.notif-entry[data-severity="warning"] .notif-icon {
+	color: #e7be64;
+}
+.notif-entry[data-severity="critical"] .notif-icon {
+	color: #f47777;
+}
 .notif-mark-all {
 	padding: 3px 6px;
 	color: #4a6a4a;

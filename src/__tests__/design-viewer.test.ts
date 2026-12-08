@@ -185,7 +185,9 @@ describe("mission designer popout", () => {
 		colony.stockpile.resources.iron = 0;
 		refreshColonyShipyard("Earth");
 		expect(openDesignViewer()).toBe(true);
-		expect(doc.querySelector("#yard-report")?.textContent).toContain("Projected finishBlocked");
+		expect(doc.querySelector("#yard-report")?.textContent).toContain(
+			"Waiting for Iron (0 stock, 0/d inflow)",
+		);
 		expect(document.querySelector("#colony-ship-cost")?.textContent).toContain(
 			"Blocked by a build ahead",
 		);

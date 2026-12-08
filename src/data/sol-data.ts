@@ -3,6 +3,7 @@ import type { SystemData } from "../types";
 export function getSolSystem(): SystemData {
 	return {
 		name: "Sol System",
+		luminosity: 1.0,
 		bodies: [
 			{
 				name: "Sol",

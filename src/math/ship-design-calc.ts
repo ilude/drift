@@ -4,13 +4,63 @@ import {
 	type EngineTierDef,
 	findComponent,
 	findEngineTier,
+	getHullMaterial,
 	getUnlockedComponents,
+	type HullMaterialDef,
+	type HullMaterialId,
+	isBridge,
 	isCommercialDrive,
 } from "../data/components";
 import { findResearch } from "../data/research";
-import type { EngineDesign, ShipDesignComponent, ShipStats } from "../data/ship-designs";
+import type {
+	EngineDesign,
+	OperationalProfile,
+	ShipDesign,
+	ShipDesignComponent,
+	ShipStats,
+} from "../data/ship-designs";
 
 export const SHIPBUILD_KG_PER_BP = 50;
+
+export function computeShipBuildPoints(design: {
+	dryMassKg: number;
+	hullMaterial?: HullMaterialId;
+	engineDesign?: EngineDesign;
+	engineCount?: number;
+}): number {
+	const material = getHullMaterial(design.hullMaterial);
+	const engineMass = (design.engineDesign?.massKg ?? 0) * (design.engineCount ?? 1);
+	const baselineMass = engineMass + (design.dryMassKg - engineMass) / material.massMultiplier;
+	const workMass =
+		material.bpMultiplier === 1 ? design.dryMassKg : baselineMass * material.bpMultiplier;
+	return Math.ceil(workMass / SHIPBUILD_KG_PER_BP - 1e-9);
+}
+
+export function computeShipResourceCost(design: {
+	dryMassKg: number;
+	hullMaterial?: HullMaterialId;
+	components?: readonly ShipDesignComponent[];
+	engineDesign?: EngineDesign;
+	engineCount?: number;
+}): Record<string, number> {
+	const massKg = design.dryMassKg;
+	const cost: Record<string, number> = {
+		copper: Math.ceil(massKg / 50),
+		silicon: Math.ceil(massKg / 100),
+	};
+	const hull = getHullMaterial(design.hullMaterial);
+	for (const [id, kg] of Object.entries(hull.materials)) cost[id] = Math.ceil((kg * massKg) / 1000);
+	const add = (materials: Readonly<Record<string, number>> | undefined, count: number) => {
+		for (const [id, kg] of Object.entries(materials ?? {})) {
+			cost[id] = (cost[id] ?? 0) + kg * count;
+		}
+	};
+	for (const slot of design.components ?? [])
+		add(findComponent(slot.componentId)?.materials, slot.count);
+	const drive = design.engineDesign;
+	if (drive) add(findEngineTier(drive.tierId)?.materials, drive.sizeHS * (design.engineCount ?? 1));
+	return cost;
+}
 
 export function formatMass(kg: number): string {
 	return kg >= 1000 ? `${(kg / 1000).toLocaleString()} t` : `${kg.toLocaleString()} kg`;
@@ -39,10 +89,18 @@ export function computeEngineStats(tier: EngineTierDef, powerPct: number, sizeHS
 
 // Quarter-MW increments keep electrical budgets exact. This load does not affect thrust.
 function engineAuxDrawMW(tier: EngineTierDef, powerPct: number, sizeHS: number): number {
-	return Math.max(0.25, Math.ceil(sizeHS * (powerPct / 100) * Math.sqrt(tier.baseAccelG / 0.1)) / 4);
+	return (
+		Math.max(0.25, Math.ceil(sizeHS * (powerPct / 100) * Math.sqrt(tier.baseAccelG / 0.1)) / 4) *
+		(tier.auxPowerMultiplier ?? 1)
+	);
 }
 
 interface ComponentTotals {
+	systems: ComponentDef[];
+	quarters: { def: ComponentDef; count: number }[];
+	bridgeCrew: number;
+	transitDrawMW: number;
+	boilOffKgPercent: number;
 	massKg: number;
 	fuelCapacityKg: number;
 	cargoCapacityKg: number;
@@ -61,27 +119,43 @@ function accumulateSlot(totals: ComponentTotals, def: ComponentDef, count: numbe
 	totals.fuelCapacityKg += (def.fuelCapacityKg ?? 0) * count;
 	totals.cargoCapacityKg += (def.cargoCapacityKg ?? 0) * count;
 	totals.crewCapacity += (def.crewCapacity ?? 0) * count;
-	totals.crewRequired += def.crewRequired * count;
+	totals.transitDrawMW += (def.transitDrawMW ?? 0) * count;
+	totals.boilOffKgPercent += (def.boilOffPctPerDay ?? 0) * (def.fuelCapacityKg ?? 0) * count;
 	totals.maxSupplies += (def.suppliesCapacity ?? 0) * count;
 	totals.armorHp += (def.armorHp ?? 0) * count;
 	totals.powerSupplyMW += (def.powerMW ?? 0) * count;
 	totals.reactorFuelKgPerDay += (def.fuelKgPerDay ?? 0) * count;
+	accumulateSystems(totals, def, count);
+}
+
+function accumulateSystems(totals: ComponentTotals, def: ComponentDef, count: number): void {
+	if (isBridge(def)) totals.bridgeCrew += def.crewRequired * count;
+	else totals.crewRequired += def.crewRequired * count;
+	if (def.category === "crew-quarters") totals.quarters.push({ def, count });
 	if (def.category === "sensor-suite") {
 		if (isBetterSensor(def, totals.sensor)) totals.sensor = def;
 	} else {
+		if (def.category !== "crew-quarters" && !totals.systems.includes(def)) totals.systems.push(def);
 		totals.hotelDrawMW += def.powerDrawMW * count;
 	}
 }
 
+function sensorSpeed(def?: ComponentDef): number {
+	return def?.sensorSpeedBonus ?? def?.surveySpeed ?? 1;
+}
+
 function isBetterSensor(candidate: ComponentDef, current: ComponentDef | undefined): boolean {
 	const depthDelta = (candidate.surveyLevel ?? 0) - (current?.surveyLevel ?? 0);
-	return (
-		depthDelta > 0 || (depthDelta === 0 && (candidate.surveySpeed ?? 0) > (current?.surveySpeed ?? 0))
-	);
+	return depthDelta > 0 || (depthDelta === 0 && sensorSpeed(candidate) > sensorSpeed(current));
 }
 
 function accumulateComponents(components: readonly ShipDesignComponent[]): ComponentTotals {
 	const totals: ComponentTotals = {
+		systems: [],
+		quarters: [],
+		bridgeCrew: 0,
+		transitDrawMW: 0,
+		boilOffKgPercent: 0,
 		massKg: 0,
 		fuelCapacityKg: 0,
 		cargoCapacityKg: 0,
@@ -102,6 +176,8 @@ function accumulateComponents(components: readonly ShipDesignComponent[]): Compo
 }
 
 export interface DesignStats extends ShipStats {
+	hullMaterial: HullMaterialId;
+	operationalProfile: OperationalProfile;
 	powerSupplyMW: number;
 	transitDrawMW: number;
 	surveyDrawMW: number;
@@ -114,12 +190,103 @@ export interface DesignStats extends ShipStats {
 }
 
 function surveyProfile(sensor: ComponentDef | undefined) {
-	return { level: sensor?.surveyLevel ?? 0, speedMult: sensor?.surveySpeed ?? 1 };
+	return { level: sensor?.surveyLevel ?? 0, speedMult: sensorSpeed(sensor) };
 }
 
-export function computeComponentOperations(components: readonly ShipDesignComponent[]) {
-	const { sensor, reactorFuelKgPerDay } = accumulateComponents(components);
-	return { survey: surveyProfile(sensor), reactorFuelKgPerDay };
+function getCrewRequired(totals: ComponentTotals): number {
+	if (totals.systems.some((def) => def.autonomousCore)) return 0;
+	const factor = Math.min(1, ...totals.systems.map((def) => def.crewMultiplier ?? 1));
+	return totals.bridgeCrew + Math.ceil(totals.crewRequired * factor);
+}
+
+// A few couches or long-haul berths cannot cover a larger crew.
+function crewAccommodation(
+	quarters: ComponentTotals["quarters"],
+	crew: number,
+	key: "crewGCap" | "deploymentDays",
+	fallback: number,
+): number {
+	const options = quarters
+		.map(({ def, count }) => ({
+			value: def[key] ?? fallback,
+			capacity: (def.crewCapacity ?? 0) * count,
+		}))
+		.sort((a, b) => b.value - a.value);
+	let capacity = 0;
+	for (const option of options) {
+		capacity += option.capacity;
+		if (capacity >= crew) return option.value;
+	}
+	return fallback;
+}
+
+export function getPassengerGCap(
+	components: readonly ShipDesignComponent[],
+	occupants: number,
+): number {
+	return crewAccommodation(accumulateComponents(components).quarters, occupants, "crewGCap", 0.25);
+}
+
+function operationalProfile(
+	totals: ComponentTotals,
+	hull: HullMaterialDef,
+	tier: EngineTierDef | undefined,
+	hotelDrawMW: number,
+): OperationalProfile {
+	const { systems, sensor, quarters } = totals;
+	const parts = [...systems, hull, ...(tier ? [tier] : []), ...(sensor ? [sensor] : [])];
+	const product = (
+		key:
+			| "wearMultiplier"
+			| "malfunctionMultiplier"
+			| "transitMalfunctionMultiplier"
+			| "malfDamageMultiplier",
+	) => parts.reduce((value, part) => value * (part[key] ?? 1), 1);
+	const crew = getCrewRequired(totals);
+	return Object.freeze({
+		wearMultiplier: product("wearMultiplier"),
+		malfunctionMultiplier: product("malfunctionMultiplier"),
+		transitMalfunctionMultiplier: product("transitMalfunctionMultiplier"),
+		malfDamageMultiplier: product("malfDamageMultiplier"),
+		deploymentDays: crew
+			? Math.max(
+					crewAccommodation(quarters, crew, "deploymentDays", 180),
+					...systems.map((def) => def.deploymentDays ?? 0),
+				)
+			: 0,
+		effectiveCrewGCap: crew
+			? Math.max(
+					crewAccommodation(quarters, crew, "crewGCap", 0.25),
+					...systems.map((def) => def.crewGCap ?? 0),
+				)
+			: null,
+		boilOffPctPerDay: totals.fuelCapacityKg > 0 ? totals.boilOffKgPercent / totals.fuelCapacityKg : 0,
+		selfRepairPctPerDay: Math.max(0, ...parts.map((def) => def.selfRepairPctPerDay ?? 0)),
+		navFuelBonus: Math.max(0, ...parts.map((def) => def.navFuelBonus ?? 0)),
+		surveyLevel: sensor?.surveyLevel ?? 0,
+		sensorSpeedBonus: sensorSpeed(sensor),
+		neuralCopilot: !!sensor?.neuralCopilot,
+		positronicBridge: parts.some((def) => def.positronicBridge),
+		autonomousCore: parts.some((def) => def.autonomousCore),
+		hibernation: parts.some((def) => def.hibernation),
+		reactorFuelKgPerDay: totals.reactorFuelKgPerDay,
+		hasRepairPower: totals.powerSupplyMW > 0 && totals.powerSupplyMW >= hotelDrawMW,
+		replenishmentMultiplier: Math.max(1, ...systems.map((def) => def.replenishmentMultiplier ?? 1)),
+	});
+}
+
+export function deriveOperationalProfile(
+	design: Pick<ShipDesign, "components" | "hullMaterial">,
+	engine?: EngineDesign,
+): OperationalProfile {
+	const totals = accumulateComponents(design.components);
+	const hull = getHullMaterial(design.hullMaterial);
+	return operationalProfile(
+		totals,
+		hull,
+		engine && findEngineTier(engine.tierId),
+		totals.hotelDrawMW * hull.systemPowerMultiplier,
+	);
 }
 
 /**
@@ -137,15 +304,20 @@ export function computeShipStats(
 	engineDesign: EngineDesign,
 	engineCount: number,
 	components: readonly ShipDesignComponent[],
+	hullMaterial?: HullMaterialId,
 ): DesignStats {
 	const totals = accumulateComponents(components);
 	const tier = findEngineTier(engineDesign.tierId);
 	const driveDraw = tier ? engineAuxDrawMW(tier, engineDesign.powerPct, engineDesign.sizeHS) : 0;
-	const transitDrawMW = totals.hotelDrawMW + driveDraw * engineCount;
-	const surveyDrawMW = totals.hotelDrawMW + (totals.sensor?.powerDrawMW ?? 0);
+	const hull = getHullMaterial(hullMaterial);
+	const hotelDrawMW = totals.hotelDrawMW * hull.systemPowerMultiplier;
+	const transitDrawMW =
+		(totals.hotelDrawMW + totals.transitDrawMW + driveDraw * engineCount) *
+		hull.systemPowerMultiplier;
+	const surveyDrawMW = hotelDrawMW + (totals.sensor?.powerDrawMW ?? 0) * hull.systemPowerMultiplier;
 	const { powerSupplyMW, reactorFuelKgPerDay } = totals;
 	const survey = surveyProfile(totals.sensor);
-	const dryMassKg = totals.massKg + engineDesign.massKg * engineCount;
+	const dryMassKg = totals.massKg * hull.massMultiplier + engineDesign.massKg * engineCount;
 
 	// Total thrust (in mass-equivalent units) divided by total dry mass.
 	// Force of one engine = accelG * massKg * G_ACCEL (Newtons).
@@ -158,9 +330,11 @@ export function computeShipStats(
 		fuelCapacityKg: totals.fuelCapacityKg,
 		cargoCapacityKg: totals.cargoCapacityKg,
 		crewCapacity: totals.crewCapacity,
-		crewRequired: totals.crewRequired,
+		crewRequired: getCrewRequired(totals),
+		hullMaterial: hull.id,
+		operationalProfile: operationalProfile(totals, hull, tier, hotelDrawMW),
 		maxSupplies: totals.maxSupplies,
-		sensorMultiplier: totals.sensor?.surveySpeed ?? 0,
+		sensorMultiplier: totals.sensor ? survey.speedMult : 0,
 		accelG,
 		ispS: engineDesign.ispS,
 		armorHp: totals.armorHp,
@@ -179,6 +353,8 @@ export function computeShipStats(
 export type DesignFix =
 	| { field: "engineCount"; value: number }
 	| { field: "engineDesignId" | "name" }
+	| { field: "engineSpec"; value: Pick<EngineDesign, "tierId" | "powerPct" | "sizeHS"> }
+	| { field: "hullMaterial"; value: HullMaterialId }
 	| { field: "components"; remove?: readonly string[]; add?: ShipDesignComponent };
 
 export function applyComponentFix(
@@ -205,6 +381,7 @@ export interface DesignIssue {
 	fix?: DesignFix;
 }
 export interface DesignDraft {
+	hullMaterial?: HullMaterialId;
 	engineDesign: EngineDesign | undefined;
 	engineCount: number;
 	components: readonly ShipDesignComponent[];
@@ -242,24 +419,25 @@ function validateComponents(
 			add("invalid-component-count", `${def.name} needs a positive whole count.`, remove);
 			continue;
 		}
-		if (isLocked(def.prerequisiteTech, researchedTechs)) {
-			add(
-				"locked-component",
-				`${def.name} requires ${researchName(def.prerequisiteTech)} research.`,
-				remove,
-			);
+		const missing = [def.prerequisiteTech, ...(def.additionalTechs ?? [])].find((tech) =>
+			isLocked(tech, researchedTechs),
+		);
+		if (missing) {
+			add("locked-component", `${def.name} requires ${researchName(missing)} research.`, remove);
 		}
 		categories.add(def.category);
-		if (def.category === "bridge") bridgeCount += count;
+		if (isBridge(def)) bridgeCount += count;
 	}
 	if (bridgeCount !== 1)
 		add("bridge", `Ship must have exactly 1 bridge (found ${bridgeCount}).`, {
 			field: "components",
-			remove: COMPONENT_DEFS.filter((def) => def.category === "bridge").map((def) => def.id),
+			remove: COMPONENT_DEFS.filter(isBridge).map((def) => def.id),
 			add: { componentId: "bridge-standard", count: 1 },
 		});
-	const { crewRequired, crewCapacity } = accumulateComponents(components);
-	if (!categories.has("crew-quarters") || crewCapacity < crewRequired)
+	const totals = accumulateComponents(components);
+	const crewRequired = getCrewRequired(totals);
+	const { crewCapacity } = totals;
+	if (crewRequired > crewCapacity)
 		add(
 			categories.has("crew-quarters") ? "crew-capacity" : "crew-quarters",
 			`Crew quarters hold ${crewCapacity}, but ${crewRequired} crew are required. Add quarters.`,
@@ -272,22 +450,33 @@ function validateComponents(
 
 export function bestUnlockedReactor(
 	researchedTechs: ReadonlySet<string>,
+	affordable: (reactor: ComponentDef) => boolean = () => true,
 ): ComponentDef | undefined {
 	return getUnlockedComponents(researchedTechs)
-		.filter((def) => def.category === "reactor")
+		.filter((def) => def.category === "reactor" && affordable(def))
 		.sort((a, b) => (b.powerMW ?? 0) - (a.powerMW ?? 0))[0];
 }
 
-function checkPower(stats: DesignStats, researchedTechs: ReadonlySet<string>): DesignIssue[] {
-	const reactor = bestUnlockedReactor(researchedTechs);
+function checkPower(
+	stats: DesignStats,
+	researchedTechs: ReadonlySet<string>,
+	resources?: Readonly<Record<string, number>>,
+): DesignIssue[] {
 	const deficit = stats.requiredPowerMW - stats.powerSupplyMW;
-	const fix =
-		reactor?.powerMW && deficit > 0
-			? addUnits(
-					reactor.id,
-					Math.ceil((stats.requiredPowerMW / 0.9 - stats.powerSupplyMW) / reactor.powerMW),
+	const units = (reactor: ComponentDef) =>
+		Math.ceil((stats.requiredPowerMW / 0.9 - stats.powerSupplyMW) / (reactor.powerMW ?? 1));
+	const reactor =
+		deficit > 0
+			? bestUnlockedReactor(
+					researchedTechs,
+					(candidate) =>
+						!resources ||
+						Object.entries(candidate.materials ?? {}).every(
+							([id, kg]) => (resources[id] ?? 0) >= kg * units(candidate),
+						),
 				)
 			: undefined;
+	const fix = reactor?.powerMW && deficit > 0 ? addUnits(reactor.id, units(reactor)) : undefined;
 	const issues: DesignIssue[] = [];
 	for (const [mode, margin] of [
 		["Transit", stats.transitMarginMW],
@@ -311,12 +500,21 @@ function checkPower(stats: DesignStats, researchedTechs: ReadonlySet<string>): D
 export function evaluateDesign(
 	draft: DesignDraft,
 	researchedTechs: ReadonlySet<string>,
+	yardResources?: Readonly<Record<string, number>>,
 ): {
 	stats: DesignStats | null;
 	issues: DesignIssue[];
 } {
-	const { engineDesign, engineCount, components } = draft;
+	const { engineDesign, engineCount, components, hullMaterial } = draft;
 	const issues = validateComponents(components, researchedTechs);
+	const hull = getHullMaterial(hullMaterial);
+	if (isLocked(hull.prerequisiteTech, researchedTechs))
+		issues.push({
+			code: "locked-hull",
+			severity: "block",
+			message: `${hull.name} requires ${researchName(hull.prerequisiteTech)} research.`,
+			fix: { field: "hullMaterial", value: "steel" },
+		});
 	const tier = engineDesign && findEngineTier(engineDesign.tierId);
 	if (!tier) {
 		issues.push({
@@ -343,9 +541,9 @@ export function evaluateDesign(
 	}
 	const stats =
 		engineDesign && validCount(engineCount)
-			? computeShipStats(engineDesign, engineCount, components)
+			? computeShipStats(engineDesign, engineCount, components, hullMaterial)
 			: null;
-	if (stats) issues.push(...checkPower(stats, researchedTechs));
+	if (stats) issues.push(...checkPower(stats, researchedTechs, yardResources));
 	return { stats, issues };
 }
 

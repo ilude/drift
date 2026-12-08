@@ -11,6 +11,7 @@ vi.mock("../rendering/scene", () => ({
 	ZOOM_BASE: 300,
 }));
 
+import { seedStartingColonies } from "../core/colonies";
 import { rebuildEntityMaps } from "../core/entities";
 import { GameClock } from "../core/game-clock";
 import { invalidateIntentsCache, publishIntent } from "../core/intents";
@@ -116,21 +117,16 @@ function setupSystem(bodies: BodyEntry[], ships: ShipEntry[]): void {
 	state.simTime = new GameClock(100);
 	state.fuelBurnMultiplier = 1;
 	state.surveyMultiplier = 0.1;
-	state.colonies = new Map();
 	state.engineDesigns = new Map();
 	state.shipDesigns = new Map();
 	rebuildEntityMaps();
+	const captains = [...state.officers.values()];
+	seedStartingColonies();
+	for (const captain of captains) state.officers.set(captain.id, captain);
 	invalidateIntentsCache();
 }
 
 describe("computeSurveyPlan", () => {
-	beforeEach(() => {
-		state.colonies = new Map();
-		state.colonies.set("Earth", {
-			bodyName: "Earth",
-		} as never);
-	});
-
 	it("returns null when commander judgment is too low", () => {
 		const earth = mockBody("Earth", 200, 0, true);
 		const target1 = mockBody("Mars", 248, 0);

@@ -1,6 +1,11 @@
 import * as THREE from "three";
 import { findAsteroidEntity, findBody, findShip } from "../core/entities";
-import { getUnreadCount, markAllRead, markRead } from "../core/notifications";
+import {
+	getUnreadCount,
+	markAllRead,
+	markRead,
+	resolveNotificationTarget,
+} from "../core/notifications";
 import { formatDateTime, gameLog, simTimeToDate, state, truncateDate } from "../core/state";
 import { generateSystem } from "../data/system-generator";
 import {
@@ -26,7 +31,7 @@ import { openPersonnelPanel } from "./personnel-panel";
 import { closeResearchViewer, isResearchViewerOpen, openResearchViewer } from "./research-viewer";
 import { closeResourceViewer, isResourceViewerOpen, openResourceViewer } from "./resource-viewer";
 import { setupSaveControls } from "./save-controls";
-import { recenterOnStar, selectBody } from "./selection";
+import { recenterOnStar, selectAsteroid, selectBody } from "./selection";
 
 // --- Body list panel ---
 
@@ -64,7 +69,11 @@ function buildBodyListItem(entry: BodyEntry): HTMLDivElement {
 	const dot = item.querySelector<HTMLElement>(".body-color-dot");
 	const name = item.querySelector<HTMLElement>(".body-list-name");
 	if (dot) dot.style.backgroundColor = entry.data.color;
-	if (name) name.textContent = entry.data.name;
+	if (name)
+		name.textContent =
+			isShipEntry(entry) && entry.status === "derelict"
+				? `${entry.data.name} (derelict)`
+				: entry.data.name;
 
 	if (isShipEntry(entry)) {
 		const spanEl = item.querySelector(".ship-fuel-pct") as HTMLSpanElement;
@@ -366,7 +375,7 @@ function updateBodyLabelEntry(entry: BodyEntry, ctx: LabelUpdateCtx): void {
 	}
 	const catKey = (entry.isMoon ? "Moon" : entry.data.type) as CategoryKey;
 	const showLabels = cv[catKey]?.labels ?? true;
-	const orbitingShipHidden = isShipEntry(entry) && entry.shipState === "orbiting";
+	const orbitingShipHidden = isShipEntry(entry) && entry.shipState === "orbiting" && !entry.status;
 	setLabelDisplay(entry, showLabels && !orbitingShipHidden ? "" : "none");
 	updateBodyLabelContent(entry, orbitingShipsAtBody);
 	const radius = entry.screenSize || 0.3;
@@ -497,7 +506,7 @@ const astLabelVec = new THREE.Vector3();
 function buildOrbitingShipsMap(): Map<string, ShipEntry[]> {
 	const map = new Map<string, ShipEntry[]>();
 	for (const entry of state.bodyMeshes) {
-		if (isShipEntry(entry) && entry.shipState === "orbiting") {
+		if (isShipEntry(entry) && entry.shipState === "orbiting" && !entry.status) {
 			const host = entry.hostPlanetName;
 			if (!map.has(host)) map.set(host, []);
 			map.get(host)?.push(entry);
@@ -975,6 +984,7 @@ function renderNotifDropdown(dropdown: HTMLElement): void {
 	for (const notif of recent) {
 		const entry = document.createElement("div");
 		entry.className = `notif-entry${notif.read ? " notif-entry-read" : ""}`;
+		if (notif.severity) entry.dataset.severity = notif.severity;
 
 		const date = simTimeToDate(notif.simTime);
 		const y = date.getFullYear();
@@ -987,14 +997,16 @@ function renderNotifDropdown(dropdown: HTMLElement): void {
 		entry.innerHTML =
 			`<span class="notif-time">${timeStr}</span>` + `<span class="notif-icon">${icon}</span>`;
 		entry.append(notif.message);
+		if ((notif.repeatCount ?? 1) > 1) entry.append(` ×${notif.repeatCount}`);
 
 		entry.addEventListener("click", () => {
 			markRead(notif.id);
-			if (notif.bodyName) {
-				// TODO: asteroid notifications need resolveEntity + asteroid selection support
-				const [body, bodyFound] = findBody(notif.bodyName);
-				if (bodyFound) selectBody(body);
-			}
+			const target = resolveNotificationTarget(notif);
+			if (target?.bodyEntry) selectBody(target.bodyEntry);
+			else if (target?.asteroidHit) {
+				const { asteroid, beltEntry } = target.asteroidHit;
+				selectAsteroid({ asteroid, belt: beltEntry.belt, index: asteroid.beltIndex ?? 0 });
+			} else if (notif.type === "ship-destroyed") openPersonnelPanel();
 			dropdown.classList.add("hidden");
 		});
 

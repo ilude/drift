@@ -10,7 +10,12 @@ import {
 import { listRouteBodyNames } from "../core/entities";
 import { addNotification } from "../core/notifications";
 import { state } from "../core/state";
-import { COMPONENT_DEFS, ENGINE_TIER_DEFS, getUnlockedEngineTiers } from "../data/components";
+import {
+	COMPONENT_DEFS,
+	ENGINE_TIER_DEFS,
+	getUnlockedEngineTiers,
+	HULL_MATERIALS,
+} from "../data/components";
 import { DESIGN_PRESETS } from "../data/design-presets";
 import { findResearch } from "../data/research";
 import type { ShipDesign } from "../data/ship-designs";
@@ -39,13 +44,17 @@ function buildSnapshot() {
 				? [{ name: tier.name, research }]
 				: [];
 		}),
-		components: COMPONENT_DEFS.filter((part) => part.category !== "armor").map((part) => {
-			return {
-				...part,
-				locked: !!part.prerequisiteTech && !state.researchedTechs.has(part.prerequisiteTech),
-				research: researchDetails(part.prerequisiteTech),
-			};
+		components: COMPONENT_DEFS.map((part) => {
+			const missing = [part.prerequisiteTech, ...(part.additionalTechs ?? [])].find(
+				(tech) => tech && !state.researchedTechs.has(tech),
+			);
+			return { ...part, locked: !!missing, research: researchDetails(missing ?? null) };
 		}),
+		hullMaterials: HULL_MATERIALS.map((material) => ({
+			...material,
+			locked: !!material.prerequisiteTech && !state.researchedTechs.has(material.prerequisiteTech),
+			research: researchDetails(material.prerequisiteTech),
+		})),
 		presets: DESIGN_PRESETS.map(({ role, label }) => ({ role, label, draft: getPresetDraft(role) })),
 		yards: [...state.colonies.values()]
 			.filter((c) => c.installations.shipyard > 0)
@@ -74,13 +83,20 @@ function queueDesignProblem(design: ShipDesign | undefined): string | null {
 }
 
 function buildPreview(draft: ShipDesignDraft, options: PreviewOptions) {
-	const report = previewShipDesign(draft, undefined, options);
 	const colony = state.colonies.get(options.colonyName);
+	const report = previewShipDesign(draft, undefined, options, colony?.stockpile.resources);
 	const selected = options.queueDesignId ? state.shipDesigns.get(options.queueDesignId) : undefined;
 	const queueProblem =
 		(options.queueDesignId ? queueDesignProblem(selected) : null) ??
 		shipbuildQueueProblem(colony, options.shipName);
-	const hull = options.queueDesignId ? selected : report.stats;
+	const hull = options.queueDesignId
+		? selected
+		: report.stats && {
+				...report.stats,
+				components: draft.components,
+				engineDesign: report.engine ?? undefined,
+				engineCount: draft.engineCount,
+			};
 	return { ...report, queueProblem, queue: colony && hull ? previewShipbuild(colony, hull) : null };
 }
 
@@ -160,6 +176,8 @@ function isShipDraft(value: unknown): value is ShipDesignDraft {
 		typeof value.engineDesignId === "string" &&
 		isEngineSpec(value.engineSpec) &&
 		typeof value.engineCount === "number" &&
+		(value.hullMaterial === undefined ||
+			HULL_MATERIALS.some((material) => material.id === value.hullMaterial)) &&
 		(value.role === undefined || DESIGN_PRESETS.some((p) => p.role === value.role)) &&
 		Array.isArray(value.components) &&
 		value.components.every(

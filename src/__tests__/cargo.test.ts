@@ -6,6 +6,7 @@ import {
 	getCargoWeightKg,
 	getMissionTransferTarget,
 	hasMissionOrders,
+	planHaulLoop,
 	tickMissionOrders,
 } from "../core/cargo";
 import { defaultGovernorPolicy } from "../core/governor";
@@ -64,6 +65,7 @@ function mockColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			automatedMine: 0,
 			massDriver: 0,
 			fuelRefinery: 0,
+			hydroponics: 0,
 		},
 		stockpile: {
 			fuelKg: 100000,
@@ -72,7 +74,10 @@ function mockColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			flatPacked: {},
 		},
 		massDriverTarget: null,
+		massDriverResource: null,
 		academyProgress: 0,
+		instructorId: null,
+		instructorFocus: null,
 		governorId: null,
 		governorPolicy: defaultGovernorPolicy(),
 		researchPoints: 0,
@@ -88,6 +93,121 @@ function step(type: MissionStep["type"], opts: Partial<MissionStep> = {}): Missi
 	return { id: `step-${Math.random()}`, type, ...opts };
 }
 
+describe("frontier cargo", () => {
+	beforeEach(() => {
+		state.shipDesigns.set("test-design", {
+			id: "test-design",
+			cargoCapacityKg: 10_000,
+		} as ShipDesign);
+		state.colonies = new Map([["Earth", mockColony("Earth")]]);
+	});
+
+	it("loads and unloads strategic supplies without touching the raw resource map", () => {
+		const colony = state.colonies.get("Earth");
+		if (!colony) throw new Error("Earth fixture missing");
+		const ship = mockShip({
+			missionOrders: [
+				step("load-cargo", { itemId: "supplies", quantity: 100 }),
+				step("unload-cargo", { itemId: "supplies", quantity: 100 }),
+			],
+		});
+		tickMissionOrders(ship, 1);
+		expect(ship.cargoHold.supplies).toBe(100);
+		expect(colony.stockpile.supplies).toBe(900);
+		tickMissionOrders(ship, 1);
+		expect(ship.cargoHold.supplies).toBeUndefined();
+		expect(colony.stockpile.supplies).toBe(1000);
+		expect(colony.stockpile.resources.supplies).toBeUndefined();
+	});
+
+	it("waits for required packs and assembles locally only when explicitly deployed", () => {
+		const colony = state.colonies.get("Earth");
+		if (!colony) throw new Error("Earth fixture missing");
+		const itemId = "flat-mine";
+		const ship = mockShip({
+			missionOrders: [
+				step("load-cargo", { itemId, quantity: 1 }),
+				step("unload-cargo", { itemId }),
+				step("load-cargo", { itemId, quantity: 1 }),
+				step("unload-cargo", { itemId, deploy: true }),
+			],
+		});
+		tickMissionOrders(ship, 5);
+		expect(ship.missionOrderIndex).toBe(0);
+		colony.stockpile.flatPacked[itemId] = 1;
+		tickMissionOrders(ship, 0.25);
+		expect(ship.cargoHold[itemId]).toBeUndefined();
+		tickMissionOrders(ship, 0.25);
+		tickMissionOrders(ship, 0.5);
+		expect(colony.stockpile.flatPacked[itemId]).toBe(1);
+		expect(colony.installations.automatedMine).toBe(0);
+		tickMissionOrders(ship, 0.5);
+		tickMissionOrders(ship, 0.5);
+		expect(colony.stockpile.flatPacked[itemId]).toBeUndefined();
+		expect(colony.installations.automatedMine).toBe(1);
+	});
+
+	it("waits for a useful haul, rechecks the load port, and still allows a one-off small load", () => {
+		const luna = mockColony("Luna", { population: 0 });
+		luna.stockpile.resources.iron = 7;
+		state.colonies.set("Luna", luna);
+		const ship = mockShip({ hostPlanetName: "Luna" });
+		expect(planHaulLoop(ship, "Earth", "Luna")).toBe(true);
+		tickMissionOrders(ship, 1);
+		tickMissionOrders(ship, 1);
+		expect(ship.cargoHold.iron).toBe(7);
+		expect(ship.missionOrders[ship.missionOrderIndex].holdReason).toBe(
+			"Waiting for minerals at Luna (7/500 kg loaded)",
+		);
+
+		ship.hostPlanetName = "Earth"; // Interrupted by a safety order.
+		const earth = state.colonies.get("Earth");
+		if (!earth) throw new Error("Earth fixture missing");
+		earth.stockpile.resources.iron = 1000;
+		tickMissionOrders(ship, 1);
+		expect(getMissionTransferTarget(ship)).toBe("Luna");
+		expect(earth.stockpile.resources.iron).toBe(1000);
+
+		ship.hostPlanetName = "Luna";
+		luna.stockpile.resources.iron = 493;
+		tickMissionOrders(ship, 1);
+		expect(ship.cargoHold.iron).toBe(500);
+		expect(getMissionTransferTarget(ship)).toBe("Earth");
+
+		luna.stockpile.resources.iron = 7;
+		const oneOff = mockShip({
+			hostPlanetName: "Luna",
+			missionOrders: [step("load-cargo", { itemId: "*raw", targetBodyName: "Luna" })],
+		});
+		tickMissionOrders(oneOff, 1);
+		expect(oneOff.cargoHold.iron).toBe(7);
+		expect(hasMissionOrders(oneOff)).toBe(false);
+	});
+
+	it("stocks a plain unloaded outpost kit without attempting to found a colony", () => {
+		const ship = mockShip({
+			cargoHold: { "flat-outpost-kit": 1 },
+			missionOrders: [step("unload-cargo", { itemId: "flat-outpost-kit", targetBodyName: "Earth" })],
+		});
+		tickMissionOrders(ship, 2);
+		expect(ship.cargoHold).toEqual({});
+		expect(state.colonies.get("Earth")?.stockpile.flatPacked["flat-outpost-kit"]).toBe(1);
+		expect(state.colonies.size).toBe(1);
+		expect(hasMissionOrders(ship)).toBe(false);
+	});
+
+	it("does not consume an outpost kit on an already founded body", () => {
+		const ship = mockShip({
+			cargoHold: { "flat-outpost-kit": 1 },
+			missionOrders: [step("unload-cargo", { itemId: "flat-outpost-kit", deploy: true })],
+		});
+		tickMissionOrders(ship, 2);
+		expect(ship.cargoHold["flat-outpost-kit"]).toBe(1);
+		expect(state.colonies.size).toBe(1);
+		expect(hasMissionOrders(ship)).toBe(false);
+	});
+});
+
 describe("cargo weight", () => {
 	it("computes zero weight for empty hold", () => {
 		const ship = mockShip();
@@ -99,9 +219,9 @@ describe("cargo weight", () => {
 		expect(getCargoWeightKg(ship)).toBe(700);
 	});
 
-	it("computes correct weight for flat-packed items (500 kg each)", () => {
-		const ship = mockShip({ cargoHold: { "flat-mine": 2, "flat-factory": 3 } });
-		expect(getCargoWeightKg(ship)).toBe(2500);
+	it("weighs flat-packs using each catalog item mass", () => {
+		const ship = mockShip({ cargoHold: { "flat-mine": 2, "flat-outpost-kit": 3 } });
+		expect(getCargoWeightKg(ship)).toBe(7000);
 	});
 
 	it("computes mixed weight correctly", () => {

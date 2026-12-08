@@ -1,13 +1,21 @@
 import { DIST_SCALE } from "../math/orbit";
-import { AU_TO_KM, computeTotalFuelCost } from "../math/ship-physics";
-import type { ShipEntry, SurveyCandidate, SurveyPlan } from "../types";
+import { AU_TO_KM, quoteTransferLeg } from "../math/ship-physics";
+import type { ShipEntry, ShipPhysicsState, SurveyCandidate, SurveyPlan } from "../types";
 import { isSurveyable } from "../types";
 import { getNearestColonyForShip } from "./colonies";
 import { computeSafetyMargin } from "./commander";
 import { collectAsteroidCandidates, collectBodyCandidates } from "./commands";
 import { findBody } from "./entities";
 import { clearIntent, getClaimedTargets, publishIntent } from "./intents";
-import { resolveCommander, resolveShipPhysics, resolveShipSensorLevel } from "./ship-utils";
+import {
+	getCrewDaysAway,
+	resolveCommander,
+	resolveCrewDeploymentLimit,
+	resolveOperationalProfile,
+	resolveShipPhysics,
+	resolveShipSensorLevel,
+	shipUsesCrewMorale,
+} from "./ship-utils";
 import { state } from "./state";
 
 const AVG_SURVEY_DAYS = 10;
@@ -84,13 +92,8 @@ function simulateTour(
 	accelG: number,
 	fuelBudgetKg: number,
 	daysBudget: number,
-	physics: {
-		ispS: number;
-		dryMassKg: number;
-		fuelCapacityKg: number;
-		fuelMod: number;
-		opBurnKgPerDay?: number;
-	},
+	physics: ShipPhysicsState & { fuelCapacityKg: number },
+	hibernation: boolean,
 	opMult: number,
 ): TourResult {
 	const remaining = [...candidates];
@@ -99,6 +102,7 @@ function simulateTour(
 	let curZ = startZ;
 	let fuelUsed = 0;
 	let daysUsed = 0;
+	let awakeDays = 0;
 
 	while (remaining.length > 0) {
 		// Find nearest candidate to current position
@@ -116,32 +120,23 @@ function simulateTour(
 
 		const next = remaining[bestIdx];
 		const hopDistKm = candidateDistKm(curX, curZ, next.x, next.z);
-		const hopCost = computeTotalFuelCost(
+		const remainingFuel = physics.fuelKg - fuelUsed;
+		const hopCost = quoteTransferLeg(
 			hopDistKm,
-			accelG,
-			physics.ispS,
-			physics.dryMassKg,
-			physics.fuelCapacityKg,
+			{ ...physics, accelG, fuelKg: remainingFuel },
 			opMult,
-			physics.fuelMod,
-			physics.opBurnKgPerDay,
 		);
 
 		// Check return cost from this candidate
 		const returnDistKm = candidateDistKm(next.x, next.z, colonyX, colonyZ);
-		const returnCost = computeTotalFuelCost(
+		const returnCost = quoteTransferLeg(
 			returnDistKm,
-			accelG,
-			physics.ispS,
-			physics.dryMassKg,
-			physics.fuelCapacityKg,
+			{ ...physics, accelG, fuelKg: Math.max(0, remainingFuel - hopCost.totalFuelKg) },
 			opMult,
-			physics.fuelMod,
-			physics.opBurnKgPerDay,
 		);
 
 		const projectedFuel = fuelUsed + hopCost.totalFuelKg + returnCost.totalFuelKg;
-		const projectedDays = daysUsed + hopCost.transferDays + AVG_SURVEY_DAYS;
+		const projectedDays = awakeDays + (hibernation ? 0 : hopCost.transferDays) + AVG_SURVEY_DAYS;
 
 		if (projectedFuel > fuelBudgetKg) break;
 		if (projectedDays > daysBudget) break;
@@ -149,6 +144,7 @@ function simulateTour(
 		targets.push(next.name);
 		fuelUsed += hopCost.totalFuelKg;
 		daysUsed += hopCost.transferDays + AVG_SURVEY_DAYS;
+		awakeDays = projectedDays;
 		curX = next.x;
 		curZ = next.z;
 		remaining.splice(bestIdx, 1);
@@ -219,29 +215,14 @@ function computeReturnFuelKg(
 	colonyX: number,
 	colonyZ: number,
 	accelG: number,
-	physics: {
-		ispS: number;
-		dryMassKg: number;
-		fuelCapacityKg: number;
-		fuelMod: number;
-		opBurnKgPerDay?: number;
-	},
+	physics: ShipPhysicsState & { fuelCapacityKg: number },
 	opMult: number,
 ): number {
 	if (targets.length === 0) return 0;
 	const lastTarget = candidates.find((c) => c.name === targets[targets.length - 1]);
 	if (!lastTarget) return 0;
 	const returnDist = candidateDistKm(lastTarget.x, lastTarget.z, colonyX, colonyZ);
-	const returnCost = computeTotalFuelCost(
-		returnDist,
-		accelG,
-		physics.ispS,
-		physics.dryMassKg,
-		physics.fuelCapacityKg,
-		opMult,
-		physics.fuelMod,
-		physics.opBurnKgPerDay,
-	);
+	const returnCost = quoteTransferLeg(returnDist, { ...physics, accelG }, opMult);
 	return returnCost.totalFuelKg;
 }
 
@@ -272,19 +253,19 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 
 	// Days budget: time until morale drops to threshold
 	const moraleThreshold = getMoraleThreshold(ship);
-	const daysSinceLeave = state.simTime.days - ship.crew.lastShoreLeave;
-	const daysBudget = estimateDaysBudget(daysSinceLeave, ship.crew.deploymentLimit, moraleThreshold);
+	const daysSinceLeave = getCrewDaysAway(ship, state.simTime.days);
+	const daysBudget = shipUsesCrewMorale(ship)
+		? estimateDaysBudget(daysSinceLeave, resolveCrewDeploymentLimit(ship), moraleThreshold)
+		: Infinity;
+	const hibernation = !!resolveOperationalProfile(ship)?.hibernation;
 
 	const physicsParams = {
-		ispS: physics.ispS,
-		dryMassKg: physics.dryMassKg,
+		...physics,
 		fuelCapacityKg: ship.fuelCapacityKg,
-		fuelMod: physics.fuelMod,
-		opBurnKgPerDay: physics.opBurnKgPerDay,
 	};
 
 	const tours = THROTTLE_LEVELS.map((fraction) => {
-		const accelG = physics.accelG * fraction;
+		const accelG = Math.min(physics.accelG, physics.crewGCap ?? Infinity) * fraction;
 		return {
 			tour: simulateTour(
 				candidates,
@@ -296,6 +277,7 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 				ship.fuelKg / margin,
 				daysBudget,
 				physicsParams,
+				hibernation,
 				opMult,
 			),
 			accelG,

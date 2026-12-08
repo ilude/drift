@@ -155,7 +155,11 @@ export function listShips(): ShipEntry[] {
 export function listShipsAtBody(bodyName: string): ShipEntry[] {
 	const ships: ShipEntry[] = [];
 	for (const entry of bodyMap.values()) {
-		if (isShipEntry(entry) && entry.hostPlanetName === bodyName && entry.shipState === "orbiting") {
+		if (
+			isShipEntry(entry) &&
+			(entry.stationTarget ?? entry.hostPlanetName) === bodyName &&
+			entry.shipState === "orbiting"
+		) {
 			ships.push(entry);
 		}
 	}

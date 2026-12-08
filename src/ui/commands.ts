@@ -1,4 +1,15 @@
 import {
+	cargoItemName,
+	getCargoCapacityKg,
+	getCargoWeightKg,
+	hasMissionOrders,
+	OUTPOST_CARGO_KG,
+	planDeployOutpost,
+	planHaulLoop,
+} from "../core/cargo";
+import { canPlanOutpost } from "../core/colonies";
+import { PRODUCTION_DEFS } from "../core/colony-economy";
+import {
 	addCommand,
 	checkCondition,
 	removeCommand,
@@ -7,16 +18,12 @@ import {
 	setImmediateCommand,
 	toggleCommand,
 } from "../core/commands";
-import { findBody } from "../core/entities";
+import { findBody, listRouteBodyNames } from "../core/entities";
 import { getFleetDirective } from "../core/fleets";
+import { addNotification } from "../core/notifications";
 import { state } from "../core/state";
+import { estimateShipLeg, resolveTransferBody } from "../core/transfers";
 import { RESOURCES } from "../data/resources";
-import {
-	brachistochroneDeltaV,
-	brachistochroneTime,
-	ENGINE_TYPES,
-	G_ACCEL,
-} from "../math/ship-physics";
 import { initiateTransfer } from "../rendering/rendering";
 import type {
 	CommandCondition,
@@ -26,7 +33,6 @@ import type {
 	MissionStepType,
 	ShipEntry,
 } from "../types";
-import { isShipEntry } from "../types";
 
 const COMMAND_NAMES: Record<CommandType, string> = {
 	"survey-nearest": "Survey nearest",
@@ -67,10 +73,28 @@ const IMMEDIATE_ORDERS: Array<{ label: string; command: CommandType }> = [
 
 const TRANSFER_CATEGORIES: Array<{ type: string; label: string }> = [
 	{ type: "Planet", label: "Planets" },
+	{ type: "Moon", label: "Moons" },
+	{ type: "Comet", label: "Comets" },
 	{ type: "Dwarf Planet", label: "Dwarf Planets" },
 	{ type: "Centaur", label: "Centaurs" },
 	{ type: "Asteroid", label: "Asteroids" },
 ];
+
+function transferDestinations(type: string): string[] {
+	return listRouteBodyNames().filter((name) => findBody(name)[0]?.data.type === type);
+}
+
+function transferOptionLabel(ship: ShipEntry, name: string): string {
+	if (ship.shipState !== "orbiting") return `${name} (ship in transit)`;
+	if (name === (ship.stationTarget ?? ship.hostPlanetName)) return `${name} (here)`;
+	const target = resolveTransferBody(name);
+	const leg = target && estimateShipLeg(ship, target);
+	if (!leg) return `${name} (unreachable on current fuel)`;
+	const { transferDays } = leg;
+	const time =
+		transferDays < 1 ? `${Math.round(transferDays * 24)}h` : `${transferDays.toFixed(1)}d`;
+	return `${name} (${time} · ${leg.accelG.toFixed(3)}g · ${Math.round(leg.totalFuelKg).toLocaleString()} kg fuel)`;
+}
 
 function buildTransferBodyList(
 	ship: ShipEntry,
@@ -87,32 +111,15 @@ function buildTransferBodyList(
 	backItem.addEventListener("click", onBack);
 	parentDropdown.appendChild(backItem);
 
-	const engine = ENGINE_TYPES.find((e) => e.id === ship.engineId);
-	const hostEntry = state.bodyMeshes.find(
-		(e) => e.data.name === ship.hostPlanetName && !e.isMoon && !isShipEntry(e),
-	);
-	const r1 = hostEntry ? hostEntry.data.distance : ship.data.distance;
-	const accelMS2 = engine ? engine.accelG * G_ACCEL : 0;
-
-	const destinations = state.bodyMeshes.filter((e) => e.data.type === categoryType);
-	for (const dest of destinations) {
+	for (const name of transferDestinations(categoryType)) {
 		const item = document.createElement("div");
 		item.className = "cmd-preset-item";
-
-		if (dest.data.distance !== r1 && accelMS2 > 0) {
-			const dv = brachistochroneDeltaV(r1, dest.data.distance, accelMS2);
-			const days = brachistochroneTime(r1, dest.data.distance, accelMS2);
-			const timeStr = days < 1 ? `${Math.round(days * 24)}h` : `${days.toFixed(1)}d`;
-			item.textContent = `${dest.data.name} (${Math.round(dv)} km/s, ${timeStr})`;
-		} else {
-			item.textContent = `${dest.data.name} (here)`;
-		}
-
+		item.textContent = transferOptionLabel(ship, name);
 		item.addEventListener("click", () => {
-			const [targetEntry, targetEntryFound] = findBody(dest.data.name);
-			if (targetEntryFound) {
-				if (getFleetDirective(ship)) setImmediateCommand(ship, "transfer-to", dest.data.name);
-				else initiateTransfer(ship, targetEntry, true);
+			const target = resolveTransferBody(name);
+			if (target && name !== (ship.stationTarget ?? ship.hostPlanetName)) {
+				if (getFleetDirective(ship)) setImmediateCommand(ship, "transfer-to", name);
+				else initiateTransfer(ship, target, true);
 			}
 			parentDropdown.remove();
 			renderCommandTree(ship, container);
@@ -136,7 +143,7 @@ function buildTransferSubMenu(
 	parentDropdown.appendChild(backItem);
 
 	for (const cat of TRANSFER_CATEGORIES) {
-		const count = state.bodyMeshes.filter((e) => e.data.type === cat.type).length;
+		const count = transferDestinations(cat.type).length;
 		if (count === 0) continue;
 
 		const item = document.createElement("div");
@@ -213,6 +220,10 @@ function buildGiveOrderButton(ship: ShipEntry, container: HTMLElement): HTMLDivE
 }
 
 export function renderCommandTree(ship: ShipEntry, container: HTMLElement): void {
+	if (ship.status || ship.maintenance.hullIntegrity <= 0) {
+		container.textContent = "Derelict ships cannot accept orders.";
+		return;
+	}
 	container.innerHTML = "";
 
 	// Heading
@@ -506,7 +517,9 @@ function formatMissionStep(step: MissionStep): string {
 		case "load-cargo":
 		case "unload-cargo": {
 			const qty = step.quantity != null && step.quantity > 0 ? ` \u00d7${step.quantity}` : "";
-			return `${label} ${step.itemId ?? "?"}${qty}`;
+			const id = step.itemId ?? "?";
+			const port = step.targetBodyName ? ` at ${step.targetBodyName}` : "";
+			return `${step.deploy ? "Deploy" : label} ${cargoItemName(id)}${qty}${port}`;
 		}
 		case "repeat":
 			return `${label} \u21ba`;
@@ -524,7 +537,7 @@ function buildMissionTransferPicker(
 	const showCategories = () => {
 		dropdown.innerHTML = "";
 		for (const cat of TRANSFER_CATEGORIES) {
-			const count = state.bodyMeshes.filter((e) => e.data.type === cat.type).length;
+			const count = transferDestinations(cat.type).length;
 			if (count === 0) continue;
 			const item = document.createElement("div");
 			item.className = "cmd-preset-item";
@@ -542,16 +555,15 @@ function buildMissionTransferPicker(
 		backItem.addEventListener("click", showCategories);
 		dropdown.appendChild(backItem);
 
-		const destinations = state.bodyMeshes.filter((e) => e.data.type === categoryType);
-		for (const dest of destinations) {
+		for (const name of transferDestinations(categoryType)) {
 			const item = document.createElement("div");
 			item.className = "cmd-preset-item";
-			item.textContent = dest.data.name;
+			item.textContent = name;
 			item.addEventListener("click", () => {
 				ship.missionOrders.push({
 					id: missionStepId(),
 					type: "transfer-to",
-					target: dest.data.name,
+					target: name,
 				});
 				ship.missionOrderIndex = 0;
 				dropdown.remove();
@@ -570,21 +582,40 @@ function buildItemPicker(
 	container: HTMLElement,
 	wrapper: HTMLElement,
 	stepType: "load-cargo" | "unload-cargo",
+	deploy = false,
 ): void {
 	const dropdown = document.createElement("div");
 	dropdown.className = "cmd-preset-list";
 	dropdown.style.maxHeight = "200px";
 	dropdown.style.overflowY = "auto";
 
-	for (const res of RESOURCES) {
+	const packs = PRODUCTION_DEFS.map((pack) => ({
+		id: pack.id,
+		label: `${pack.name} (${pack.massKg} kg)`,
+	}));
+	const items = deploy
+		? packs
+		: [
+				{ id: "*raw", label: "All raw minerals (*raw)" },
+				{ id: "supplies", label: "Colony supplies" },
+				{ id: "fuel", label: "Fuel (kg)" },
+				...packs,
+				...RESOURCES.map((res) => ({ id: res.id, label: `${res.symbol} ${res.name}` })),
+			];
+	for (const choice of items) {
 		const item = document.createElement("div");
 		item.className = "cmd-preset-item";
-		item.textContent = `${res.symbol} ${res.name}`;
+		item.textContent = choice.label;
 		item.addEventListener("click", () => {
 			ship.missionOrders.push({
 				id: missionStepId(),
 				type: stepType,
-				itemId: res.id,
+				itemId: choice.id,
+				deploy,
+				targetBodyName:
+					[...ship.missionOrders].reverse().find((step) => step.type === "transfer-to")?.target ??
+					ship.stationTarget ??
+					ship.hostPlanetName,
 			});
 			ship.missionOrderIndex = 0;
 			dropdown.remove();
@@ -641,7 +672,12 @@ function buildMissionStepRow(
 
 	const labelSpan = document.createElement("span");
 	labelSpan.className = "cmd-command";
-	labelSpan.textContent = formatMissionStep(step);
+	const active = index === ship.missionOrderIndex;
+	const status =
+		step.holdReason ?? (active && ship.transferTarget ? `En route to ${ship.transferTarget}` : "");
+	labelSpan.textContent = status
+		? `${formatMissionStep(step)} · ${status}`
+		: formatMissionStep(step);
 
 	const spacer = document.createElement("span");
 	spacer.style.flex = "1";
@@ -664,6 +700,65 @@ function buildMissionStepRow(
 	row.appendChild(spacer);
 	row.appendChild(removeBtn);
 
+	return row;
+}
+
+function missionTargetPicker(label: string, values: string[]): HTMLSelectElement {
+	const select = document.createElement("select");
+	select.setAttribute("aria-label", label);
+	select.add(new Option(label, ""));
+	for (const value of values) select.add(new Option(value, value));
+	return select;
+}
+
+function frontierTargets(ship: ShipEntry) {
+	if (getCargoCapacityKg(ship) <= 0 || hasMissionOrders(ship)) return null;
+	const homes = [...state.colonies.values()]
+		.filter((colony) => colony.population > 0)
+		.map((colony) => colony.bodyName);
+	const candidates = listRouteBodyNames().filter((name) => {
+		const [body] = findBody(name);
+		return body && !state.colonies.has(name) && canPlanOutpost(body);
+	});
+	const outposts = [...state.colonies.values()]
+		.filter((colony) => colony.population === 0)
+		.map((colony) => colony.bodyName);
+	return homes.length && (candidates.length || outposts.length)
+		? { homes, candidates, outposts }
+		: null;
+}
+
+function renderFrontierMacros(
+	ship: ShipEntry,
+	container: HTMLElement,
+	{ homes, candidates, outposts }: NonNullable<ReturnType<typeof frontierTargets>>,
+) {
+	const row = document.createElement("div");
+	row.className = "colony-form";
+	const home = missionTargetPicker("Home colony", homes);
+	const station = ship.stationTarget ?? ship.hostPlanetName;
+	home.value = homes.includes(station) ? station : homes[0];
+	row.append(home);
+	for (const [label, targets, plan] of [
+		["Deploy Outpost", candidates, planDeployOutpost],
+		["Haul Loop", outposts, planHaulLoop],
+	] as const) {
+		if (!targets.length) continue;
+		const destination = missionTargetPicker(
+			label === "Deploy Outpost" ? "Surveyed body" : "Mining outpost",
+			targets,
+		);
+		if (targets.length === 1) destination.value = targets[0];
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = "cmd-add-btn";
+		button.textContent = label;
+		button.addEventListener("click", () => {
+			if (plan(ship, home.value, destination.value)) renderMissionOrders(ship, container);
+			else addNotification("info", "Choose valid destinations and make room in the cargo hold.");
+		});
+		row.append(destination, button);
+	}
 	return row;
 }
 
@@ -696,8 +791,9 @@ function renderMissionOrders(ship: ShipEntry, container: HTMLElement): void {
 	let addDropdown: HTMLDivElement | null = null;
 
 	addBtn.addEventListener("click", () => {
-		if (addDropdown) {
-			addDropdown.remove();
+		const openPicker = addWrapper.querySelector(".cmd-preset-list");
+		if (openPicker) {
+			openPicker.remove();
 			addDropdown = null;
 			return;
 		}
@@ -741,6 +837,16 @@ function renderMissionOrders(ship: ShipEntry, container: HTMLElement): void {
 		});
 		addDropdown.appendChild(unloadItem);
 
+		const deployItem = document.createElement("div");
+		deployItem.className = "cmd-preset-item";
+		deployItem.textContent = "Deploy flat-pack...";
+		deployItem.addEventListener("click", () => {
+			addDropdown?.remove();
+			addDropdown = null;
+			buildItemPicker(ship, container, addWrapper, "unload-cargo", true);
+		});
+		addDropdown.appendChild(deployItem);
+
 		const repeatItem = document.createElement("div");
 		repeatItem.className = "cmd-preset-item";
 		repeatItem.textContent = "Repeat \u21ba";
@@ -775,28 +881,64 @@ function renderMissionOrders(ship: ShipEntry, container: HTMLElement): void {
 	}
 
 	section.appendChild(btnRow);
-
-	// Step list
-	if (ship.missionOrders.length > 0) {
-		const list = document.createElement("div");
-		list.className = "cmd-tree";
-		for (let i = 0; i < ship.missionOrders.length; i++) {
-			list.appendChild(buildMissionStepRow(ship, container, i));
-		}
-		section.appendChild(list);
+	for (const name of ["macros", "list", "hold"]) {
+		const content = document.createElement("div");
+		content.dataset.mission = name;
+		section.appendChild(content);
 	}
-
-	// Cargo hold contents
-	const holdEntries = Object.entries(ship.cargoHold).filter(([, qty]) => qty > 0);
-	if (holdEntries.length > 0) {
-		const cargoDiv = document.createElement("div");
-		cargoDiv.style.fontSize = "10px";
-		cargoDiv.style.color = "#888";
-		cargoDiv.style.marginTop = "4px";
-		const items = holdEntries.map(([id, qty]) => `${id} \u00d7${qty}`).join(", ");
-		cargoDiv.textContent = `Cargo: ${items}`;
-		section.appendChild(cargoDiv);
-	}
-
 	container.appendChild(section);
+	refreshMissionOrders(ship, container);
+}
+
+function refreshMacros(ship: ShipEntry, container: HTMLElement, macros: HTMLElement): void {
+	const targets = frontierTargets(ship);
+	const key = JSON.stringify(targets);
+	if (macros.dataset.targets !== key && !macros.contains(document.activeElement)) {
+		const selected = new Map(
+			Array.from(macros.querySelectorAll("select"), (picker) => [picker.ariaLabel, picker.value]),
+		);
+		macros.replaceChildren(...(targets ? [renderFrontierMacros(ship, container, targets)] : []));
+		for (const picker of macros.querySelectorAll("select")) {
+			const prior = selected.get(picker.ariaLabel);
+			if (Array.from(picker.options).some((option) => option.value === prior))
+				picker.value = prior ?? "";
+		}
+		macros.dataset.targets = key;
+	}
+	const freeKg = getCargoCapacityKg(ship) - getCargoWeightKg(ship);
+	for (const button of macros.querySelectorAll("button")) {
+		button.disabled =
+			hasMissionOrders(ship) ||
+			freeKg < (button.textContent === "Deploy Outpost" ? OUTPOST_CARGO_KG : 1);
+	}
+}
+
+export function refreshMissionOrders(ship: ShipEntry, container: HTMLElement): void {
+	const macros = container.querySelector<HTMLElement>('[data-mission="macros"]');
+	const list = container.querySelector<HTMLElement>('[data-mission="list"]');
+	const hold = container.querySelector<HTMLElement>('[data-mission="hold"]');
+	if (!macros || !list || !hold) return;
+	if (ship.status || ship.maintenance.hullIntegrity <= 0) {
+		container.textContent = "Derelict ships cannot accept orders.";
+		return;
+	}
+	refreshMacros(ship, container, macros);
+	const key = JSON.stringify([ship.missionOrderIndex, ship.transferTarget, ship.missionOrders]);
+	if (list.dataset.orders !== key) {
+		list.dataset.orders = key;
+		list.className = "cmd-tree";
+		list.replaceChildren(
+			...ship.missionOrders.map((_, i) => buildMissionStepRow(ship, container, i)),
+		);
+		if (ship.missionOrders.length && !hasMissionOrders(ship)) list.append("Mission complete");
+	}
+	const items = Object.entries(ship.cargoHold)
+		.filter(([, qty]) => qty > 0)
+		.map(([id, qty]) => `${cargoItemName(id)} ×${qty.toLocaleString()}`)
+		.join(", ");
+	const text = items ? `Cargo: ${items}` : "";
+	if (hold.textContent !== text) {
+		hold.style.cssText = "font-size:10px;color:#888;margin-top:4px";
+		hold.textContent = text;
+	}
 }

@@ -5,12 +5,14 @@ import {
 	assignAdministrator,
 	assignCaptain,
 	canAssignLabs,
+	getAcademyInstructor,
 	getAdministratorCandidates,
 	getAutoFillCaptain,
+	getInstructorFocus,
 	getPersonnelVacancies,
 	getScientistsAtColony,
 } from "../core/personnel";
-import { state } from "../core/state";
+import { simTimeToDate, state } from "../core/state";
 
 interface Vacancy {
 	label: string;
@@ -112,6 +114,40 @@ function vacancyRow(vacancy: Vacancy): HTMLElement {
 	return row;
 }
 
+function renderIncidents(): HTMLElement {
+	const section = document.createElement("section");
+	const heading = document.createElement("h3");
+	heading.textContent = "Incidents / Lost Ships";
+	section.append(heading);
+	for (const incident of [...state.lostShips].reverse()) {
+		const row = document.createElement("p");
+		const date = simTimeToDate(incident.day).toLocaleDateString();
+		row.textContent = `${date} · ${incident.shipName} (${incident.status}) · ${incident.location}: ${incident.cause}. Commander: ${incident.captainName ?? "Acting crew"}.`;
+		if (incident.passengerNames.length)
+			row.append(` Passengers: ${incident.passengerNames.join(", ")}.`);
+		section.append(row);
+	}
+	return section;
+}
+
+function renderInstructorBillets(): HTMLElement {
+	const section = document.createElement("section");
+	const heading = document.createElement("h3");
+	heading.textContent = "Academy Instructor Billets";
+	section.append(heading);
+	for (const colony of state.colonies.values()) {
+		if (!colony.installations.academy) continue;
+		const instructor = getAcademyInstructor(colony);
+		const row = document.createElement("p");
+		row.textContent = instructor
+			? `${colony.bodyName}: ${instructor.name} · ${colony.instructorFocus ?? getInstructorFocus(instructor)} · unavailable for command`
+			: `${colony.bodyName}: vacant · appoint a local officer in the Colony Academy card`;
+		section.append(row);
+	}
+	section.hidden = section.childElementCount === 1;
+	return section;
+}
+
 export function openPersonnelPanel(): void {
 	const dialog = document.querySelector<HTMLDialogElement>("#personnel-panel");
 	const content = dialog?.querySelector(".operations-content");
@@ -119,5 +155,7 @@ export function openPersonnelPanel(): void {
 	const vacancies = getVacancies();
 	content.replaceChildren(...vacancies.map(vacancyRow));
 	if (!vacancies.length) content.textContent = "No open vacancies.";
+	content.append(renderInstructorBillets());
+	if (state.lostShips.length) content.prepend(renderIncidents());
 	if (!dialog.open) dialog.show();
 }

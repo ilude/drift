@@ -1,8 +1,9 @@
 import type { AppState, ColonyInstallationId, ColonyState, GovernorPolicy } from "../types";
 import {
+	type ColonyEnvironment,
 	canAffordConstruction,
+	computeColonySupplies,
 	computeColonyWorkforce,
-	getColonyDailySupplyDrain,
 	INSTALLATION_KEYS,
 	INSTALLATION_WORKERS,
 } from "./colony-economy";
@@ -24,7 +25,8 @@ type GovernorContext = Pick<AppState, "administrators" | "scientists" | "supplyM
 
 export function getGovernor(colony: ColonyState, game: Pick<AppState, "administrators">) {
 	const person = game.administrators.get(colony.governorId ?? "");
-	return person?.assignment?.bodyName === colony.bodyName &&
+	return !person?.deceased &&
+		person?.assignment?.bodyName === colony.bodyName &&
 		person.colonyBodyName === colony.bodyName
 		? person
 		: undefined;
@@ -38,6 +40,11 @@ export function getGovernorBonuses(colony: ColonyState, game: Pick<AppState, "ad
 		logistics: bonus(skills?.logistics),
 		science: bonus(skills?.science),
 	};
+}
+
+export function mitigateSiteSurcharge(penalty: number, skill = 0, hardened = false): number {
+	const mitigation = Math.min(0.5, 2 * Math.max(0, skill) + (hardened ? 0.1 : 0));
+	return 1 + (penalty - 1) * (1 - mitigation);
 }
 
 interface GovernorDecision {
@@ -111,7 +118,11 @@ function constructionProposal(colony: ColonyState): Proposal | null {
 		: null;
 }
 
-function getGovernorProposals(colony: ColonyState, game: GovernorContext) {
+function getGovernorProposals(
+	colony: ColonyState,
+	game: GovernorContext,
+	environment: ColonyEnvironment,
+) {
 	const { domains } = colony.governorPolicy;
 	const scientists = [...game.scientists.values()].filter(
 		(person) => person.colonyBodyName === colony.bodyName,
@@ -119,8 +130,7 @@ function getGovernorProposals(colony: ColonyState, game: GovernorContext) {
 	const freeLabs =
 		colony.installations.lab - scientists.reduce((sum, person) => sum + person.assignedLabs, 0);
 	const unassigned = scientists.filter((person) => !person.assignedLabs).length;
-	const supplyDays =
-		colony.stockpile.supplies / (getColonyDailySupplyDrain(colony, game.supplyMultiplier) || 1);
+	const { runway: supplyDays } = computeColonySupplies(colony, game.supplyMultiplier, environment);
 	return [
 		domains.mining && miningProposal(colony),
 		domains.infrastructure && infrastructureProposal(colony, unassigned, freeLabs),
@@ -144,12 +154,13 @@ function governorPolicyBlock(colony: ColonyState, game: GovernorContext, allocat
 export function previewGovernorDecision(
 	colony: ColonyState,
 	game: GovernorContext,
+	environment: ColonyEnvironment = {},
 ): { decision: GovernorDecision | null; reason: string } {
 	const allocationPct = Math.max(0, Math.min(100, colony.governorPolicy.allocationCapPct));
 	const blocked = governorPolicyBlock(colony, game, allocationPct);
 	if (blocked) return { decision: null, reason: blocked };
-	const proposals = getGovernorProposals(colony, game);
-	const { availableWorkers, usedWorkers } = computeColonyWorkforce(colony);
+	const proposals = getGovernorProposals(colony, game, environment);
+	const { availableWorkers, usedWorkers } = computeColonyWorkforce(colony, environment.habitability);
 	for (const [installationType, reason] of proposals) {
 		const workers = INSTALLATION_WORKERS[INSTALLATION_KEYS[installationType]];
 		if (usedWorkers + workers > availableWorkers || !canAffordConstruction(colony, installationType))
@@ -169,8 +180,11 @@ export function previewGovernorDecision(
 export function governorDecide(
 	colony: ColonyState,
 	game: GovernorContext,
+	environment?: ColonyEnvironment,
 ): GovernorDecision | null {
-	return colony.governorPolicy.enabled ? previewGovernorDecision(colony, game).decision : null;
+	return colony.governorPolicy.enabled
+		? previewGovernorDecision(colony, game, environment).decision
+		: null;
 }
 
 export function governorSkillFor(installation: ColonyInstallationId) {

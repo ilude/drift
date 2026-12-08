@@ -1,16 +1,24 @@
 import {
+	allowsAiResearch,
+	CONSTRUCTION_DEFS,
 	cancelResearchProject,
 	canResearchTech,
+	computeColonyQualities,
 	computeProjectRpPerDay,
+	computeScientistRpPerLab,
+	getScientistSiteSynergy,
 	queueResearchProjectForScientist,
 	RESEARCH_DEFS,
 	removeFromScientistQueue,
 	reorderScientistQueue,
+	setResearchAiAssisted,
 	setResearchPaused,
 } from "../core/colonies";
 import { addNotification } from "../core/notifications";
 import { getFreeResearchLabs, setScientistLabs } from "../core/personnel";
 import { state } from "../core/state";
+import { COMPONENT_DEFS, ENGINE_TIER_DEFS, HULL_MATERIALS } from "../data/components";
+import { findResearch, RESEARCH_CATEGORIES, TECH_EFFECTS } from "../data/research";
 import type { ColonyResearchProject } from "../types";
 
 // ---------------------------------------------------------------------------
@@ -29,6 +37,8 @@ interface ScientistSnapshot {
 	colonyBodyName: string | null;
 	primaryCategory: string;
 	categoryBonuses: Record<string, number>;
+	rpPerLab: Record<string, number>;
+	siteSynergy: boolean;
 	rpPerDay: number;
 	adminCap: number;
 	assignedLabs: number;
@@ -50,6 +60,8 @@ interface ProjectSnapshot {
 	totalRp: number;
 	progressPct: number;
 	rpPerDay: number;
+	aiAssisted?: boolean;
+	aiPreview?: { normal: number; assisted: number };
 	etaDay: number | null;
 	status: "active" | "paused" | "queued";
 	queueIndex: number | null;
@@ -61,6 +73,7 @@ interface TechSnapshot {
 	category: string;
 	rpCost: number;
 	effectText: string;
+	unlocks: TechUnlock[];
 	description: string;
 	prerequisites: string[];
 	prereqNames: string[];
@@ -91,24 +104,36 @@ function getScientistName(id: string | null): string {
 }
 
 function buildScientistSnapshots(): ScientistSnapshot[] {
-	return [...state.scientists.values()].map((scientist) => {
-		const colony = state.colonies.get(scientist.colonyBodyName ?? "");
-		const project = state.researchProjects.get(scientist.activeProjectTechId ?? "");
-		return {
-			id: scientist.id,
-			name: scientist.name,
-			colonyBodyName: scientist.colonyBodyName,
-			primaryCategory: scientist.primaryCategory,
-			categoryBonuses: { ...scientist.categoryBonuses },
-			rpPerDay: colony && project ? computeProjectRpPerDay(colony, project, scientist) : 0,
-			adminCap: scientist.adminCap,
-			assignedLabs: scientist.assignedLabs,
-			colonyAvailableLabs: colony ? getFreeResearchLabs(colony) : 0,
-			activeProjectTechId: scientist.activeProjectTechId,
-			projectQueue: [...scientist.projectQueue],
-			isIdle: scientist.activeProjectTechId === null && scientist.projectQueue.length === 0,
-		};
-	});
+	return [...state.scientists.values()]
+		.filter((scientist) => !scientist.deceased)
+		.map((scientist) => {
+			const colony = state.colonies.get(scientist.colonyBodyName ?? "");
+			const project = state.researchProjects.get(scientist.activeProjectTechId ?? "");
+			const quality = colony && computeColonyQualities(colony).research;
+			return {
+				id: scientist.id,
+				name: scientist.name,
+				colonyBodyName: scientist.colonyBodyName,
+				primaryCategory: scientist.primaryCategory,
+				categoryBonuses: { ...scientist.categoryBonuses },
+				rpPerLab: colony
+					? Object.fromEntries(
+							RESEARCH_CATEGORIES.map((category) => [
+								category,
+								computeScientistRpPerLab(colony, scientist, category, quality),
+							]),
+						)
+					: {},
+				siteSynergy: getScientistSiteSynergy(scientist.colonyBodyName, scientist.primaryCategory),
+				rpPerDay: colony && project ? computeProjectRpPerDay(colony, project, scientist) : 0,
+				adminCap: scientist.adminCap,
+				assignedLabs: scientist.assignedLabs,
+				colonyAvailableLabs: colony ? getFreeResearchLabs(colony) : 0,
+				activeProjectTechId: scientist.activeProjectTechId,
+				projectQueue: [...scientist.projectQueue],
+				isIdle: scientist.activeProjectTechId === null && scientist.projectQueue.length === 0,
+			};
+		});
 }
 
 export function projectSnapshotFromActive(project: ColonyResearchProject): ProjectSnapshot {
@@ -130,6 +155,14 @@ export function projectSnapshotFromActive(project: ColonyResearchProject): Proje
 		totalRp,
 		progressPct,
 		rpPerDay,
+		aiAssisted: project.aiAssisted ?? false,
+		aiPreview:
+			colony && allowsAiResearch() && !project.paused && project.leadScientistId
+				? {
+						normal: computeProjectRpPerDay(colony, project, undefined, false),
+						assisted: computeProjectRpPerDay(colony, project, undefined, true),
+					}
+				: undefined,
 		etaDay:
 			rpPerDay > 0 ? state.simTime.days + Math.max(0, totalRp - project.progressRp) / rpPerDay : null,
 		status: project.paused ? "paused" : project.leadScientistId ? "active" : "queued",
@@ -148,6 +181,7 @@ function buildProjectSnapshots(): ProjectSnapshot[] {
 
 	// Include techs queued on scientists but not yet activated into researchProjects
 	for (const scientist of state.scientists.values()) {
+		if (scientist.deceased) continue;
 		scientist.projectQueue.forEach((techId, queueIndex) => {
 			if (includedTechIds.has(techId)) return;
 			const def = RESEARCH_DEFS.find((d) => d.id === techId);
@@ -175,10 +209,42 @@ function buildProjectSnapshots(): ProjectSnapshot[] {
 	return snaps;
 }
 
+type TechUnlock = {
+	kind: "Component" | "Drive" | "Hull" | "Installation" | "Empire";
+	name: string;
+	alsoRequires?: readonly string[];
+};
+
+export function getTechUnlocks(techId: string): TechUnlock[] {
+	const unlocks: TechUnlock[] = [];
+	for (const part of COMPONENT_DEFS) {
+		const prerequisites = [part.prerequisiteTech, ...(part.additionalTechs ?? [])];
+		if (!prerequisites.includes(techId)) continue;
+		const alsoRequires = prerequisites.flatMap((id) =>
+			id && id !== techId ? [findResearch(id)?.name ?? id] : [],
+		);
+		unlocks.push({ kind: "Component", name: part.name, alsoRequires });
+	}
+	for (const [kind, choices] of [
+		["Drive", ENGINE_TIER_DEFS],
+		["Hull", HULL_MATERIALS],
+		["Installation", CONSTRUCTION_DEFS],
+	] as const) {
+		for (const choice of choices) {
+			if (choice.prerequisiteTech === techId) unlocks.push({ kind, name: choice.name });
+		}
+	}
+	const effect = Object.entries(TECH_EFFECTS).find(([id]) => id === techId)?.[1];
+	if (effect) unlocks.push({ kind: "Empire", name: effect.label });
+	return unlocks;
+}
+
 function buildTechSnapshots(): TechSnapshot[] {
 	return RESEARCH_DEFS.map((def) => {
 		const completed = state.researchedTechs.has(def.id);
-		const queued = [...state.scientists.values()].some((s) => s.projectQueue.includes(def.id));
+		const queued = [...state.scientists.values()].some(
+			(s) => !s.deceased && s.projectQueue.includes(def.id),
+		);
 		const inProgress = state.researchProjects.has(def.id) || queued;
 		const available = !completed && canResearchTech(def.id);
 		const techState = completed
@@ -197,6 +263,7 @@ function buildTechSnapshots(): TechSnapshot[] {
 			category: def.category,
 			rpCost: def.rpCost,
 			effectText: def.effectText,
+			unlocks: getTechUnlocks(def.id),
 			description: def.description,
 			prerequisites: def.prerequisites,
 			prereqNames,
@@ -320,7 +387,7 @@ function queueOrderChange(scientist: string, from: unknown, to: unknown): boolea
 }
 
 function handleProjectAction(msg: Record<string, unknown>): boolean | string | undefined {
-	const { action, scientistId, techId, labs, paused } = msg;
+	const { action, scientistId, techId, labs, paused, aiAssisted } = msg;
 	if (typeof techId !== "string") return;
 	switch (action) {
 		case "assign-project":
@@ -328,6 +395,9 @@ function handleProjectAction(msg: Record<string, unknown>): boolean | string | u
 				const result = queueResearchProjectForScientist(scientistId, techId, labs);
 				return result.ok || result.message;
 			}
+			break;
+		case "set-ai-assistance":
+			if (typeof aiAssisted === "boolean") return setResearchAiAssisted(techId, aiAssisted);
 			break;
 		case "cancel-project":
 			return cancelResearchProject(techId);
@@ -488,6 +558,7 @@ body {
 .col-actions { white-space: nowrap; }
 .status-paused td { opacity: 0.65; }
 .status-queued td { opacity: 0.5; }
+.ai-assistance, .ai-assistance + small { display: block; }
 .status-tag { font-size: 9px; padding: 1px 4px; border-radius: 2px; margin-left: 4px; }
 .tag-active { background: #1a3a1a; color: #55aa55; }
 .tag-paused { background: #2a2a1a; color: #aaaa55; }
@@ -535,8 +606,8 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
 .tech-table tr:hover td { background: #141424; }
 .tech-table tr.selected td { background: #1a2a1a; }
 .tech-table tr.selected td:first-child { border-left: 2px solid #55aa55; }
-.tech-table tr.state-locked { opacity: 0.35; cursor: default; }
-.tech-table tr.state-completed { opacity: 0.4; cursor: default; }
+.tech-table tr.state-locked { opacity: 0.35; cursor: pointer; }
+.tech-table tr.state-completed { opacity: 0.4; cursor: pointer; }
 .tech-table tr.selected { opacity: 1; }
 .tech-table tr.selected .tech-name-col { color: #aaffaa; }
 .tech-name-col { font-weight: 500; }
@@ -868,6 +939,7 @@ function renderProjects() {
     const isPaused = p.status === 'paused';
     const pauseCls = isPaused ? ' btn-paused' : '';
     const pauseLabel = isPaused ? 'Resume' : 'Pause';
+    const ai = p.aiPreview ? \`<label class="ai-assistance"><input type="checkbox" class="ai-toggle" data-tid="\${p.techId}" \${p.aiAssisted ? "checked" : ""}> AI-assisted research</label><small>Uses 1 lab for verification to boost the rest; beats normal rate on matching specialty with 3+ labs</small><small>Normal \${p.aiPreview.normal.toFixed(2)} · AI \${p.aiPreview.assisted.toFixed(2)} RP/day</small>\` : "";
     let orderBtns = '';
     if (p.status === 'queued' && p.leadScientistId != null && p.queueIndex != null) {
       const qi = p.queueIndex;
@@ -878,7 +950,7 @@ function renderProjects() {
     }
     html += \`<tr class="status-\${p.status}">
       <td class="col-field">\${p.category}</td>
-      <td class="col-tech">\${p.techName}\${tag}</td>
+      <td class="col-tech">\${p.techName}\${tag}\${ai}</td>
       <td>\${p.colonyBodyName}</td>
       <td class="col-sci">\${p.leadScientistName}</td>
       <td class="col-num">\${bonusPct}%</td>
@@ -905,6 +977,11 @@ function renderProjects() {
     btn.addEventListener('click', () => {
       const qi = Number(btn.dataset.qi);
       window.opener?.postMessage({ type: 'research-action', action: 'reorder-queue', scientistId: btn.dataset.sci, fromIdx: qi, toIdx: qi + 1 }, location.origin);
+    });
+  });
+  tbody.querySelectorAll('.ai-toggle').forEach(input => {
+    input.addEventListener('change', () => {
+      window.opener?.postMessage({ type: 'research-action', action: 'set-ai-assistance', techId: input.dataset.tid, aiAssisted: input.checked }, location.origin);
     });
   });
   tbody.querySelectorAll('.btn-pause').forEach(btn => {
@@ -947,7 +1024,7 @@ function renderTechs() {
     </tr>\`;
   }
   tbody.innerHTML = html;
-  tbody.querySelectorAll('tr:not(.state-locked):not(.state-completed)').forEach(row => {
+  tbody.querySelectorAll('tr[data-tid]').forEach(row => {
     row.addEventListener('click', () => selectTech(row.dataset.tid));
   });
 }
@@ -968,7 +1045,8 @@ function renderTechDetail() {
     });
     prereqHtml = \`<div style="margin-top:2px;">Requires: \${parts.join(', ')}</div>\`;
   }
-  panel.innerHTML = \`<div class="det-name">\${t.name}</div><div class="det-effect">\${t.effectText}</div>\${prereqHtml}\`;
+  const unlocks = \`<strong>Unlocks</strong><ul>\${t.unlocks.map(u => \`<li>\${u.kind}: \${u.name}\${u.alsoRequires?.length ? \` (also needs \${u.alsoRequires.join(", ")})\` : ""}</li>\`).join("")}</ul>\`;
+  panel.innerHTML = \`<div class="det-name">\${t.name}</div><div class="det-effect">\${t.effectText}</div>\${unlocks}\${prereqHtml}\`;
 }
 
 function renderScientists() {
@@ -1059,9 +1137,22 @@ function updateConfirmStrip() {
   const busy = !!sci?.activeProjectTechId;
   document.getElementById('btn-set-labs').disabled =
     input.disabled || !validInput || input.valueAsNumber === sci.assignedLabs;
-  document.getElementById('lab-guidance').textContent =
-    sci?.colonyBodyName && totalLabs === 0 ? 'No free labs at ' + sci.colonyBodyName :
-    busy ? 'Queued projects use this scientist’s existing allocation. Use Set Labs to change it.' : '';
+  const guidance = [];
+  if (sci?.colonyBodyName && totalLabs === 0) guidance.push('No free labs at ' + sci.colonyBodyName);
+  if (busy) {
+    const current = snap.techs.find(t => t.id === sci.activeProjectTechId);
+    guidance.push('Keeps ' + (current?.name ?? sci.activeProjectTechId) + ' as lead until finished.');
+    if (validInput && input.valueAsNumber !== sci.assignedLabs)
+      guidance.push('Set Labs changes that project’s allocation now.');
+  } else if (tech && sci?.colonyBodyName && validInput && input.valueAsNumber > 0 && totalLabs > 0) {
+    guidance.push('Leaves the idle research roster at ' + sci.colonyBodyName + '.');
+  }
+  const labs = busy ? sci.assignedLabs : validInput ? input.valueAsNumber : 0;
+  if (tech && sci && labs > 0) {
+    const rp = (sci.rpPerLab[tech.category] ?? 0) * labs;
+    guidance.push(tech.name + ': ' + rp.toFixed(2) + ' RP/day' + (busy ? ' once active' : '') + (sci.siteSynergy ? ' (includes +20% site synergy).' : '.'));
+  }
+  document.getElementById('lab-guidance').textContent = guidance.join(' · ');
   btn.textContent = busy ? 'Queue Project' : 'Create Project';
   const hasLabs = busy ? sci.assignedLabs > 0 : validInput && input.valueAsNumber > 0;
   btn.disabled = !(tech && tech.state !== 'completed' && sci?.colonyBodyName && totalLabs > 0 && hasLabs);

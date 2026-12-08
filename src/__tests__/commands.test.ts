@@ -40,6 +40,13 @@ import type {
 	ShipEntry,
 } from "../types";
 
+beforeEach(() => {
+	const earth = makeColony("Earth");
+	earth.installations.repairYard = 2;
+	earth.installations.fuelDepot = 2;
+	state.colonies = new Map([["Earth", earth]]);
+});
+
 const DEFAULT_MAINTENANCE = {
 	age: 0,
 	totalAge: 0,
@@ -398,8 +405,24 @@ describe("tickShipSimulation", () => {
 		expect(ship.fuelKg).toBeGreaterThanOrEqual(0);
 	});
 
+	it("does not recover hull or reset shore leave at an unmanned outpost", () => {
+		state.colonies.set("Luna", makeColony("Luna", { population: 0 }));
+		for (const type of ["shore-leave", "overhaul"] as const) {
+			const ship = mockShip({
+				hostPlanetName: "Luna",
+				maintenance: { hullIntegrity: 60 },
+				crew: { count: 50, morale: 60, lastShoreLeave: -180, deploymentLimit: 180 },
+				action: { type, commandId: type, duration: 10, startTime: 0, progress: 0 },
+			});
+			tickShipSimulation(ship, 0.25, 1);
+			expect(ship.crew.lastShoreLeave).toBe(-180);
+			expect(ship.maintenance.hullIntegrity).toBe(60);
+		}
+	});
+
 	it("shore leave gradually recovers morale and repairs hull", () => {
 		const ship = mockShip({
+			hostPlanetName: "Earth",
 			crew: { count: 50, morale: 50, lastShoreLeave: 0, deploymentLimit: 180 },
 			maintenance: {
 				age: 100,
@@ -420,6 +443,7 @@ describe("tickShipSimulation", () => {
 
 	it("shore leave does not exceed 100 morale", () => {
 		const ship = mockShip({
+			hostPlanetName: "Earth",
 			crew: { count: 50, morale: 98, lastShoreLeave: 0, deploymentLimit: 180 },
 			action: { type: "shore-leave", commandId: "1", startTime: 0, duration: 30, progress: 0 },
 		});
@@ -1645,10 +1669,11 @@ describe("tickShipSimulation -- malfunction learning", () => {
 			},
 			commander: { caution: 0.3, initiative: 0.3, experience: 0 },
 		});
-		const judgmentBefore = resolveCommander(ship).caution;
+		const commander = resolveCommander(ship);
+		const judgmentBefore = commander.caution;
 		tickShipSimulation(ship, 91, 2000);
-		// Malfunction fires with integrity=1 and high age → judgment should increase
-		expect(resolveCommander(ship).caution).toBeGreaterThan(judgmentBefore);
+		// The final malfunction is recorded before the captain's ship assignment is cleared.
+		expect(commander.caution).toBeGreaterThan(judgmentBefore);
 	});
 });
 
@@ -1960,6 +1985,7 @@ function makeColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			automatedMine: 0,
 			massDriver: 0,
 			fuelRefinery: 0,
+			hydroponics: 0,
 		},
 		stockpile: { fuelKg: 2_000_000, supplies: 100_000, resources: {}, flatPacked: {} },
 		researchPoints: 0,

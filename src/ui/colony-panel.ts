@@ -13,6 +13,7 @@ import {
 	getColonyBuildPointsPerDay,
 	getConstructionProjectEtaDays,
 	getIndustryAllocations,
+	getIndustryBottleneck,
 	getProductionDef,
 	getProductionProjectEtaDays,
 	getShipbuildBpPerDay,
@@ -22,30 +23,49 @@ import {
 	pauseShipbuildProject,
 	previewQueuedShipbuild,
 	previewShipbuild,
+	setMassDriverRoute,
 	toggleConstructionProjectPaused,
 } from "../core/colonies";
+import { computeColonySupplies } from "../core/colony-economy";
 import { getGovernorBonuses, previewGovernorDecision } from "../core/governor";
 import { addNotification } from "../core/notifications";
 import {
 	ACADEMY_TRACK_LABELS,
 	ACADEMY_TRACKS,
+	assignAcademyInstructor,
 	assignAdministrator,
 	boardPersonnel,
 	describeCommandCandidate,
 	describePersonnelDuty,
+	getAcademyInstructor,
+	getAcademyInstructorCandidates,
 	getAdministratorCandidates,
 	getColonyAdministrator,
 	getDeadheadBerths,
 	getFreeResearchLabs,
+	getInstructorFocus,
+	getInstructorSkillBonus,
 	getPersonnelAtColony,
+	getPersonnelDestinations,
 	getPersonnelTransports,
+	INSTRUCTOR_FOCUS,
 	setAcademyTrack,
 } from "../core/personnel";
+import {
+	describeGovernorSiteImpact,
+	getBestSites,
+	getColonyEnvironment,
+	getConstructionBpMultiplier,
+	getSiteProfileAt,
+	SITE_USES,
+} from "../core/site-profiles";
 import { state } from "../core/state";
+import { getMinableResources } from "../data/resources";
 import { formatMass } from "../math/ship-design-calc";
 import type {
 	AcademyTrack,
 	ColonyConstructionProject,
+	ColonyInstallationId,
 	ColonyProductionProject,
 	ColonyShipbuildProject,
 	ColonyState,
@@ -69,7 +89,7 @@ function renderOverview(entry: PlanetEntry): string {
 	const qualities = computeColonyQualities(colony);
 	return `
 		<div class="colony-grid">
-			<div class="colony-card"><span class="colony-card-label">Population</span><span class="colony-card-value">${colony.population.toLocaleString()}</span></div>
+			<div class="colony-card"><span class="colony-card-label">${colony.population === 0 ? "Unmanned Outpost" : "Population"}</span><span class="colony-card-value">${colony.population.toLocaleString()}</span></div>
 			<div class="colony-card"><span class="colony-card-label">Workforce</span><span class="colony-card-value">${workforce.usedWorkers.toLocaleString()} / ${workforce.availableWorkers.toLocaleString()}</span></div>
 			<div class="colony-card"><span class="colony-card-label">Staffing</span><span class="colony-card-value">${formatPercent(workforce.staffingRatio)}</span></div>
 			<div class="colony-card"><span class="colony-card-label">Construction</span><span class="colony-card-value" id="colony-construction-quality">${formatPercent(qualities.construction)}</span></div>
@@ -78,10 +98,13 @@ function renderOverview(entry: PlanetEntry): string {
 		</div>
 		<div class="colony-stockpile">
 			<div class="colony-subheader">Stockpiles</div>
-			<div class="info-row"><span class="info-label">Fuel</span><span>${Math.round(colony.stockpile.fuelKg).toLocaleString()} kg</span></div>
-			<div class="info-row"><span class="info-label">Supplies</span><span>${Math.round(colony.stockpile.supplies).toLocaleString()} MSP</span></div>
+			<div class="info-row"><span class="info-label">Fuel</span><span id="colony-fuel-stock"></span></div>
+			<div class="info-row"><span class="info-label">Supplies</span><span id="colony-supply-stock"></span></div>
+			<div class="info-row"><span class="info-label">Supply balance</span><span id="colony-supply-balance"></span></div>
+			<div class="info-row"><span class="info-label">Raw minerals</span><span id="colony-mineral-stock"></span></div>
+			<div class="info-row"><span class="info-label">Flat-packs</span><span id="colony-pack-stock"></span></div>
 			<div class="info-row"><span class="info-label">Research Generated</span><span>${Math.floor(colony.researchPoints).toLocaleString()} RP</span></div>
-			<div class="info-row"><span class="info-label">Installations</span><span>CF ${colony.installations.constructionFactory} | Mines ${colony.installations.mine} | Yards ${colony.installations.shipyard}</span></div>
+			<div class="info-row"><span class="info-label">Installations</span><span id="colony-installation-counts"></span></div>
 		</div>
 	`;
 }
@@ -100,10 +123,17 @@ function renderInstitutions(): string {
 			<div class="info-row"><progress id="colony-academy-progress" max="1" value="0" aria-label="Graduation progress"></progress> <span id="colony-academy-eta"></span></div>
 			<div class="colony-project-meta" id="colony-academy-warning" role="status"></div>
 			<div class="colony-project-meta" id="colony-training-quality"></div>
+			<div class="colony-project-meta" id="colony-harsh-training"></div>
+			<div class="info-row" id="colony-instructor">
+				<label>Instructor: <select id="colony-instructor-select"></select></label>
+				<label>Focus: <select id="colony-instructor-focus">
+					${INSTRUCTOR_FOCUS.map((skill) => `<option value="${skill}">${skill}</option>`).join("")}
+				</select></label>
+			</div>
+			<div class="colony-project-meta" id="colony-instructor-impact"></div>
 			<div class="info-row"><span class="info-label">Research Labs</span><span id="colony-research-labs"></span></div>
 			<div class="colony-subheader">Personnel at Colony</div>
 			<div class="colony-project-meta" id="colony-personnel-summary"></div>
-			<div id="colony-personnel-transport"></div>
 		</div>
 	`;
 }
@@ -173,7 +203,11 @@ function bindGovernorPolicy(bodyName: string): void {
 			const colony = state.colonies.get(bodyName);
 			const preview = document.getElementById("governor-preview");
 			if (!colony || !preview) return;
-			const { decision, reason } = previewGovernorDecision(colony, state);
+			const { decision, reason } = previewGovernorDecision(
+				colony,
+				state,
+				getColonyEnvironment(colony),
+			);
 			const installation = CONSTRUCTION_DEFS.find((def) => def.id === decision?.installationType);
 			preview.textContent = decision
 				? `${installation?.name ?? decision.installationType} × ${decision.quantity} at up to ${decision.allocationPct}% industry. ${reason}`
@@ -220,18 +254,27 @@ function refreshGovernorSummary(colony: ColonyState): void {
 	}
 }
 
-function refreshAdministrator(bodyName: string): void {
+function refreshAdministrator(colony: ColonyState): void {
+	const { bodyName } = colony;
 	const select = document.querySelector<HTMLSelectElement>("#colony-admin-select");
 	const auto = document.querySelector<HTMLButtonElement>("#colony-admin-auto");
 	if (!select || !auto) return;
 	const current = getColonyAdministrator(bodyName);
 	const available = getAdministratorCandidates(bodyName);
 	const choices = current ? [current, ...available] : available;
-	const key = JSON.stringify(choices.map((person) => [person.id, describeCommandCandidate(person)]));
+	const labels = choices.map((person) => {
+		const impact = describeGovernorSiteImpact(colony, person);
+		return [
+			person.id,
+			`${describeCommandCandidate(person)}${impact ? ` · ${impact}` : ""}${person === current ? "" : ` · Leaves ${bodyName}'s idle roster`}`,
+		] as const;
+	});
+	const key = JSON.stringify(labels);
 	if (select.dataset.choices !== key) {
+		const vacancyImpact = describeGovernorSiteImpact(colony, null);
 		select.replaceChildren(
-			new Option("Vacant", ""),
-			...choices.map((person) => new Option(describeCommandCandidate(person), person.id)),
+			new Option(vacancyImpact ? `Vacant · ${vacancyImpact}` : "Vacant", ""),
+			...labels.map(([id, label]) => new Option(label, id)),
 		);
 		select.dataset.choices = key;
 	}
@@ -251,18 +294,61 @@ function refreshAdministrator(bodyName: string): void {
 	};
 }
 
+function refreshInstructor(colony: ColonyState): void {
+	const row = document.getElementById("colony-instructor");
+	const select = document.querySelector<HTMLSelectElement>("#colony-instructor-select");
+	const focus = document.querySelector<HTMLSelectElement>("#colony-instructor-focus");
+	const impact = document.getElementById("colony-instructor-impact");
+	if (!row || !select || !focus || !impact) return;
+	const hidden = colony.installations.academy <= 0;
+	row.classList.toggle("hidden", hidden);
+	impact.classList.toggle("hidden", hidden);
+	if (hidden) return;
+	const current = getAcademyInstructor(colony);
+	const choices = [...(current ? [current] : []), ...getAcademyInstructorCandidates(colony)];
+	const label = (person: (typeof choices)[number]) =>
+		`${describeCommandCandidate(person)}${person === current ? "" : " · leaves command pool"}`;
+	const key = JSON.stringify(choices.map((person) => [person.id, label(person)]));
+	if (select.dataset.choices !== key) {
+		select.replaceChildren(
+			new Option("None", ""),
+			...choices.map((person) => new Option(label(person), person.id)),
+		);
+		select.dataset.choices = key;
+	}
+	select.value = current?.id ?? "";
+	focus.disabled = !current;
+	const skill = current && (colony.instructorFocus ?? getInstructorFocus(current));
+	if (skill) focus.value = skill;
+	impact.textContent =
+		current && skill
+			? `Naval graduates inherit +${formatPercent(getInstructorSkillBonus(current, skill))} ${skill}; ${current.name} is unavailable for ship or fleet command.`
+			: "Naval graduates inherit 30% of the chosen skill; instructors leave the local command pool.";
+	select.onchange = () => {
+		assignAcademyInstructor(colony, select.value || null);
+		refreshColonyInstitutions(colony, true);
+	};
+	focus.onchange = () => {
+		const chosen = INSTRUCTOR_FOCUS.find((name) => name === focus.value);
+		if (current && chosen) assignAcademyInstructor(colony, current.id, chosen);
+		refreshColonyInstitutions(colony, true);
+	};
+}
+
+function personnelTransferNote(destinations: number, people: number): string {
+	if (!destinations) return "Deploy a Habitat Pod to populate another colony first";
+	return people
+		? "No ships with free passenger berths at this colony."
+		: "No local personnel to transfer.";
+}
+
 function refreshPersonnelTransport(
 	bodyName: string,
 	roster: ReturnType<typeof getPersonnelAtColony>,
 ): void {
 	const block = document.getElementById("colony-personnel-transport");
 	if (!block) return;
-	const destinations = [...state.colonies.values()].filter((other) => other.bodyName !== bodyName);
-	if (destinations.length === 0) {
-		block.replaceChildren();
-		delete block.dataset.choices;
-		return;
-	}
+	const destinations = getPersonnelDestinations(bodyName);
 	const ships = getPersonnelTransports(bodyName);
 	const groups = [
 		["Scientists", roster.scientists],
@@ -280,7 +366,7 @@ function refreshPersonnelTransport(
 	block.innerHTML = `
 		<div class="colony-subheader">Personnel Transfers</div>
 		${
-			people.length && ships.length
+			people.length && ships.length && destinations.length
 				? `
 			<form class="colony-form">
 				<select name="person" aria-label="Passenger">${groups
@@ -293,12 +379,14 @@ function refreshPersonnelTransport(
 				<select name="transport" aria-label="Transport ship">${ships.map((ship) => `<option value="${escapeHtml(ship.id)}">${escapeHtml(ship.data.name)} (${getDeadheadBerths(ship)} free)</option>`).join("")}</select>
 				<select name="destination" aria-label="Destination colony">${destinations.map((other) => `<option value="${escapeHtml(other.bodyName)}">${escapeHtml(other.name)}</option>`).join("")}</select>
 				<button type="submit" class="ctrl-btn">Board ship</button>
-				<div class="colony-project-meta">Boarding releases current duties. Send the ship to the destination to disembark.</div>
+				<div class="colony-project-meta" id="colony-transit-impact"></div>
 			</form>`
-				: `<div class="colony-project-meta">${people.length ? "No ships with free passenger berths at this colony." : "No local personnel to transfer."}</div>`
+				: `<div class="colony-project-meta">${personnelTransferNote(destinations.length, people.length)}</div>`
 		}
 	`;
 	const form = block.querySelector("form");
+	form?.addEventListener("change", () => updateTransitImpact(form, bodyName, people, ships));
+	if (form) updateTransitImpact(form, bodyName, people, ships);
 	form?.addEventListener("submit", (event) => {
 		event.preventDefault();
 		const data = new FormData(form);
@@ -321,6 +409,51 @@ function refreshPersonnelTransport(
 	});
 }
 
+function updateTransitImpact(
+	form: HTMLFormElement,
+	bodyName: string,
+	people: ReturnType<typeof getPersonnelAtColony>[keyof ReturnType<
+		typeof getPersonnelAtColony
+	>][number][],
+	ships: ReturnType<typeof getPersonnelTransports>,
+): void {
+	const impact = form.querySelector("#colony-transit-impact");
+	if (!impact) return;
+	const data = new FormData(form);
+	const person = people.find(({ id }) => id === data.get("person"));
+	const ship = ships.find(({ id }) => id === data.get("transport"));
+	const destination = state.colonies.get(String(data.get("destination")));
+	const origin = state.colonies.get(bodyName);
+	if (!person || !ship || !destination || !origin) return;
+	const governor =
+		"assignment" in person && !("rank" in person) && person.assignment?.kind === "colony"
+			? person
+			: null;
+	const originEffect = governor ? describeGovernorDeparture(origin) : "";
+	const targetEffect = governor ? describeGovernorSiteImpact(destination, governor) : "";
+	impact.textContent = [
+		`${bodyName}: ${describePersonnelDuty(person)}${originEffect ? `; ${originEffect}` : ""}`,
+		`Uses one berth on ${ship.data.name}; unavailable until arrival`,
+		`${destination.bodyName}: joins local roster; appoint after arrival${targetEffect ? ` (${targetEffect})` : ""}`,
+	].join(" · ");
+}
+
+function describeGovernorDeparture(colony: ColonyState): string {
+	const { construction, logistics, science } = getGovernorBonuses(colony, state);
+	return [
+		`loses +${formatPercent(construction)} construction, +${formatPercent(logistics)} logistics and +${formatPercent(science)} research`,
+		describeGovernorSiteImpact(colony, null),
+	]
+		.filter(Boolean)
+		.join("; ");
+}
+
+function describeAcademyEnvironment(harsh: ReturnType<typeof getAcademyTraining>["harsh"]): string {
+	return harsh.skill
+		? `Harsh-world training: slower (${harsh.rate.toFixed(2)}×), Hardened graduates (+${formatPercent(harsh.skill)} starting skill), extra supplies.`
+		: "Comfortable site: full-speed graduation.";
+}
+
 let lastInstitutionRefresh = 0;
 
 export function refreshColonyInstitutions(colony: ColonyState, force = false): void {
@@ -333,6 +466,7 @@ export function refreshColonyInstitutions(colony: ColonyState, force = false): v
 	const summary = (label: string, total: number, assigned: number) =>
 		`${label} ${total} (${total - assigned} idle, ${assigned} assigned)`;
 	const textById = {
+		...stockpileReadout(colony),
 		"colony-school-count": String(school),
 		"colony-academy-count": String(academy),
 		"colony-academy-eta":
@@ -346,6 +480,7 @@ export function refreshColonyInstitutions(colony: ColonyState, force = false): v
 				? "Switching tracks resets current graduation progress."
 				: "",
 		"colony-training-quality": `School +${formatPercent(training.schoolBonus)} speed & starting skills · Shipyard / repair yard +${formatPercent(training.navalBonus)} Naval speed · Effective ${formatPercent(training.quality)}`,
+		"colony-harsh-training": academy ? describeAcademyEnvironment(training.harsh) : "",
 		"colony-research-labs": `${lab} (${getFreeResearchLabs(colony)} free)`,
 		"colony-personnel-summary": [
 			summary(
@@ -391,11 +526,91 @@ export function refreshColonyInstitutions(colony: ColonyState, force = false): v
 			refreshColonyInstitutions(live, true);
 		};
 	}
-	refreshAdministrator(colony.bodyName);
+	refreshAdministrator(colony);
+	refreshInstructor(colony);
 	refreshGovernorSummary(colony);
 	refreshConstruction(colony);
+	refreshMassDriver(colony);
 	refreshPersonnelTransport(colony.bodyName, roster);
 	refreshShipyardReadout(colony);
+	refreshBestSites();
+}
+
+function stockpileReadout(colony: ColonyState): Record<string, string> {
+	const { production, consumption, net, runway } = computeColonySupplies(
+		colony,
+		state.supplyMultiplier,
+		getColonyEnvironment(colony),
+	);
+	const format = (value: number) => Math.round(value).toLocaleString();
+	const stock = (items: Record<string, number>, units: string) =>
+		Object.entries(items)
+			.filter(([, amount]) => amount >= 0.01)
+			.map(([id, amount]) => `${id}: ${format(amount)}${units}`)
+			.join(" · ") || "None";
+	const { constructionFactory, mine, automatedMine, shipyard, hydroponics, fuelDepot, massDriver } =
+		colony.installations;
+	const netRunway = Number.isFinite(runway) ? `${runway.toFixed(1)} days runway` : "No deficit";
+	return {
+		"colony-fuel-stock": `${format(colony.stockpile.fuelKg)} kg`,
+		"colony-supply-stock": format(colony.stockpile.supplies),
+		"colony-supply-balance": `${format(production)}/d produced · ${format(consumption)}/d used · ${net >= 0 ? "+" : ""}${format(net)}/d net · ${netRunway}`,
+		"colony-mineral-stock": stock(colony.stockpile.resources, " kg"),
+		"colony-pack-stock": stock(colony.stockpile.flatPacked, ""),
+		"colony-installation-counts": `CF ${constructionFactory} · Mines ${mine} · Auto mines ${automatedMine} · Yards ${shipyard} · Hydroponics ${hydroponics} · Depots ${fuelDepot} · Drivers ${massDriver}`,
+	};
+}
+
+function refreshMassDriver(colony: ColonyState): void {
+	const container = document.getElementById("colony-driver");
+	if (!container) return;
+	container.hidden = colony.installations.massDriver <= 0;
+	if (container.hidden) return;
+	const targets = [...state.colonies.values()].filter(
+		(entry) => entry.bodyName !== colony.bodyName && entry.installations.massDriver > 0,
+	);
+	const target = container.querySelector<HTMLSelectElement>("#colony-driver-target");
+	const resource = container.querySelector<HTMLSelectElement>("#colony-driver-resource");
+	if (!target || !resource) return;
+	updateMarkup(
+		target,
+		'<option value="">No destination</option>' +
+			targets
+				.map(
+					(entry) =>
+						`<option value="${escapeHtml(entry.bodyName)}">${escapeHtml(entry.bodyName)}</option>`,
+				)
+				.join(""),
+	);
+	target.value = colony.massDriverTarget ?? "";
+	resource.value = colony.massDriverResource ?? "";
+	target.onchange = resource.onchange = () => {
+		setMassDriverRoute(colony, target.value || null, resource.value || null);
+	};
+}
+
+function renderMassDriver(): string {
+	return `<div id="colony-driver" class="colony-stockpile" hidden>
+		<div class="colony-subheader">Mass Driver</div>
+		<div class="colony-form">
+			<label>Destination <select id="colony-driver-target"></select></label>
+			<label>Ore <select id="colony-driver-resource"><option value="">No ore selected</option>${getMinableResources()
+				.map((entry) => `<option value="${entry.id}">${entry.name}</option>`)
+				.join("")}</select></label>
+		</div>
+		<div class="colony-help">500 kg/day per driver before gravity bonuses and distance loss beyond 1 AU. Both colonies need a driver.</div>
+	</div>`;
+}
+
+function updateIndustryUnlocks(): void {
+	for (const selector of ["#colony-build-installation", "#colony-prod-item"]) {
+		const input = document.querySelector<HTMLSelectElement>(selector);
+		if (!input) continue;
+		for (const option of input.options) {
+			const tech = option.dataset.tech;
+			option.disabled = !!tech && !state.researchedTechs.has(tech);
+		}
+	}
 }
 
 function industryShareLabel(
@@ -413,7 +628,9 @@ function renderProjectRow(project: ColonyConstructionProject, colony: ColonyStat
 		project.totalQuantity <= 0
 			? 0
 			: Math.round(
-					((project.totalQuantity - project.quantityRemaining) / project.totalQuantity) * 100,
+					((project.totalQuantity - project.quantityRemaining + project.progressBp / project.totalBp) /
+						project.totalQuantity) *
+						100,
 				);
 	const etaDays = getConstructionProjectEtaDays(colony, project);
 	const etaText = project.paused ? "Paused" : etaDays === null ? "—" : `${Math.ceil(etaDays)} days`;
@@ -422,6 +639,7 @@ function renderProjectRow(project: ColonyConstructionProject, colony: ColonyStat
 			<div>
 				<div class="colony-project-title">${def?.name ?? project.installationId} × ${project.quantityRemaining}${project.owner === "governor" ? ' <span class="gov-badge">Gov</span>' : ""}</div>
 				<div class="colony-project-meta">${industryShareLabel(colony, project)} • ${percentDone}% complete • ETA: ${etaText}</div>
+				<div class="colony-project-meta">${escapeHtml(getIndustryBottleneck(colony, project) ?? "")}</div>
 			</div>
 			<div class="colony-project-actions">
 				<button type="button" class="ctrl-btn colony-project-toggle" data-project-id="${project.id}">${project.paused ? "Resume" : "Pause"}</button>
@@ -467,6 +685,13 @@ function updateMarkup(element: HTMLElement, markup: string): void {
 }
 
 function refreshConstruction(colony: ColonyState): void {
+	const select = document.querySelector<HTMLSelectElement>("#colony-build-installation");
+	if (select) {
+		const current = select.value;
+		updateMarkup(select, constructionOptions(colony));
+		if (current) select.value = current;
+	}
+	updateIndustryUnlocks();
 	for (const [id, markup] of [
 		["colony-construction-queue", renderConstructionQueue(colony)],
 		["colony-production-queue", renderProductionQueue(colony)],
@@ -482,10 +707,48 @@ function refreshConstruction(colony: ColonyState): void {
 	if (research) research.textContent = formatPercent(qualities.research);
 }
 
-function renderConstruction(): string {
-	const options = CONSTRUCTION_DEFS.map(
-		(def) => `<option value="${def.id}">${def.name} (${def.bpCost} BP)</option>`,
-	).join("");
+function constructionBenefit(id: ColonyInstallationId, site: ReturnType<typeof getSiteProfileAt>) {
+	if (!site) return 1;
+	switch (id) {
+		case "construction-factory":
+		case "fuel-refinery":
+			return site.multipliers.industry;
+		case "shipyard":
+			return site.multipliers.shipyard;
+		case "mine":
+		case "automated-mine":
+			return site.multipliers.mining;
+		case "research-lab":
+			return site.multipliers.research;
+		case "mass-driver":
+			return site.multipliers.massDriver;
+		default:
+			return 1;
+	}
+}
+
+function constructionBenefitLabel(id: ColonyInstallationId): string {
+	if (id === "research-lab") return "cold-site RP";
+	return id === "construction-factory" || id === "fuel-refinery" ? "Solar" : "output";
+}
+
+function constructionOptions(colony: ColonyState): string {
+	const site = getSiteProfileAt(colony.bodyName);
+	const cost = getConstructionBpMultiplier(colony);
+	return CONSTRUCTION_DEFS.map((def) => {
+		const benefit = constructionBenefit(def.id, site);
+		const verdicts = [];
+		if (benefit > 1)
+			verdicts.push(`★ +${formatPercent(benefit - 1)} ${constructionBenefitLabel(def.id)}`);
+		else if (benefit < 1) verdicts.push(`⚠ −${formatPercent(1 - benefit)} output`);
+		if (cost > 1) verdicts.push(`⚠ +${formatPercent(cost - 1)} BP`);
+		const verdict = verdicts.join(" · ") || "Neutral";
+		return `<option value="${def.id}" data-tech="${def.prerequisiteTech ?? ""}">${def.name} (${Number((def.bpCost * cost).toFixed(1))} BP) · ${verdict}</option>`;
+	}).join("");
+}
+
+function renderConstruction(colony: ColonyState): string {
+	const options = constructionOptions(colony);
 
 	return `
 		<div class="colony-section-block">
@@ -516,7 +779,9 @@ function renderProductionRow(project: ColonyProductionProject, colony: ColonySta
 		project.totalQuantity <= 0
 			? 0
 			: Math.round(
-					((project.totalQuantity - project.quantityRemaining) / project.totalQuantity) * 100,
+					((project.totalQuantity - project.quantityRemaining + project.progressBp / project.totalBp) /
+						project.totalQuantity) *
+						100,
 				);
 	const etaDays = getProductionProjectEtaDays(colony, project);
 	const etaText = project.paused ? "Paused" : etaDays === null ? "—" : `${Math.ceil(etaDays)} days`;
@@ -525,6 +790,7 @@ function renderProductionRow(project: ColonyProductionProject, colony: ColonySta
 			<div>
 				<div class="colony-project-title">${def?.name ?? project.itemId} × ${project.quantityRemaining}</div>
 				<div class="colony-project-meta">${industryShareLabel(colony, project)} • ${percentDone}% complete • ETA: ${etaText}</div>
+				<div class="colony-project-meta">${escapeHtml(getIndustryBottleneck(colony, project) ?? "")}</div>
 			</div>
 			<div class="colony-project-actions">
 				<button type="button" class="ctrl-btn colony-prod-toggle" data-project-id="${project.id}">${project.paused ? "Resume" : "Pause"}</button>
@@ -544,7 +810,8 @@ function renderProduction(colony: ColonyState): string {
 	if (colony.installations.constructionFactory <= 0) return "";
 
 	const options = PRODUCTION_DEFS.map(
-		(def) => `<option value="${def.id}">${def.name} (${def.bpCost} BP)</option>`,
+		(def) =>
+			`<option value="${def.id}" data-tech="${def.prerequisiteTech ?? ""}">${def.name} (${def.bpCost} BP)</option>`,
 	).join("");
 
 	return `
@@ -569,7 +836,7 @@ function renderProduction(colony: ColonyState): string {
 
 function yardFinishLabel(preview: ReturnType<typeof previewShipbuild>): string {
 	if (preview.aheadBlocked) return "Blocked by a build ahead";
-	if (preview.materials.some((item) => item.shortfall > 0)) return "Waiting for materials";
+	if (preview.materials.some((item) => item.shortfall > 0)) return "Depends on deliveries";
 	return preview.finishDays === null ? "No build capacity" : `${preview.finishDays.toFixed(2)} d`;
 }
 
@@ -583,7 +850,8 @@ function renderYardPreview(colony: ColonyState, design: ShipDesign): string {
 		.join(" ");
 	return `<div class="colony-cost-preview">
 		<span>Cost after earlier builds: </span>${cost}
-		<span> · Build: ${preview.totalBp} BP · ETA: ${yardFinishLabel(preview)}</span>
+		<span> · Build: ${preview.totalBp.toFixed(1)} BP · ETA: ${yardFinishLabel(preview)}</span>
+		<div>${escapeHtml(preview.bottleneck ?? "")}</div>
 	</div>`;
 }
 
@@ -593,14 +861,14 @@ function renderShipbuildRow(
 	designName: string,
 ): string {
 	const pct = project.totalBp <= 0 ? 0 : Math.round((project.progressBp / project.totalBp) * 100);
-	const etaText = project.paused
-		? "Paused"
-		: yardFinishLabel(previewQueuedShipbuild(colony, project));
+	const preview = previewQueuedShipbuild(colony, project);
+	const etaText = project.paused ? "Paused" : yardFinishLabel(preview);
 	return `
 		<div class="colony-project">
 			<div style="flex:1">
 				<div class="colony-project-title">${escapeHtml(project.shipName)} <span style="color:#6a8a6a">(${escapeHtml(designName)})</span></div>
 				<div class="colony-project-meta">${pct}% complete • ETA: ${etaText}</div>
+				<div class="colony-project-meta">${escapeHtml(preview.bottleneck ?? "")}</div>
 				<div class="colony-project-bar-track" style="height:4px;background:#1a2a1a;border-radius:2px;margin-top:4px">
 					<div style="width:${pct}%;height:100%;background:#446644;border-radius:2px"></div>
 				</div>
@@ -615,7 +883,10 @@ function renderShipbuildRow(
 
 function getDesignDisplayName(design: ShipDesign): string {
 	const mass = formatMass(design.dryMassKg);
-	const accel = design.accelG.toFixed(3);
+	const accel = Math.min(
+		design.accelG,
+		design.operationalProfile?.effectiveCrewGCap ?? Infinity,
+	).toFixed(3);
 	const cargo = design.cargoCapacityKg > 0 ? ` · ${formatMass(design.cargoCapacityKg)} cargo` : "";
 	return `${design.name} v${design.revision} (${mass} · ${accel}G${cargo})`;
 }
@@ -844,6 +1115,43 @@ export function refreshColonyShipyard(bodyName: string, preserveName = true): vo
 	bindShipyard(bodyName);
 }
 
+function renderBestSites(): string {
+	return `<details id="colony-best-sites" class="colony-stockpile">
+		<summary>Best Sites For…</summary>
+		<select aria-label="Best sites for">${SITE_USES.map((use) => `<option>${use}</option>`).join("")}</select>
+		<ol></ol>
+	</details>`;
+}
+
+function refreshBestSites(): void {
+	const details = document.querySelector<HTMLDetailsElement>("#colony-best-sites[open]");
+	const select = details?.querySelector("select");
+	const list = details?.querySelector("ol");
+	if (!select || !list) return;
+	const use = SITE_USES.find((candidate) => candidate === select.value);
+	if (!use) return;
+	const sites = getBestSites(use);
+	updateMarkup(
+		list,
+		sites.length
+			? sites
+					.map(
+						({ name, reason, needsHabitatPod }) =>
+							`<li><strong>${escapeHtml(name)}</strong>${needsHabitatPod ? " (needs Habitat Pod)" : ""} · ${reason}</li>`,
+					)
+					.join("")
+			: "<li>No surveyed solid bodies yet.</li>",
+	);
+}
+
+function bindBestSites(): void {
+	const details = document.querySelector<HTMLDetailsElement>("#colony-best-sites");
+	const select = details?.querySelector("select");
+	if (!details || !select) return;
+	select.onchange = refreshBestSites;
+	details.ontoggle = refreshBestSites;
+}
+
 export function renderColonyPanel(entry: PlanetEntry): void {
 	const section = getSection();
 	const [colony, found] = getColony(entry.data.name);
@@ -854,15 +1162,18 @@ export function renderColonyPanel(entry: PlanetEntry): void {
 		return;
 	}
 	section.dataset.body = colony.bodyName;
+	section.dataset.staffed = String(colony.population > 0);
 	section.classList.remove("hidden");
 	section.innerHTML = `
 		${renderOverview(entry)}
-		${renderGovernorCard()}
-		${renderInstitutions()}
-		${renderConstruction()}
+		${renderBestSites()}
+		${renderMassDriver()}
+		${colony.population > 0 ? `${renderGovernorCard()}${renderInstitutions()}${renderConstruction(colony)}` : ""}
+		<div class="colony-stockpile" id="colony-personnel-transport"></div>
 		${renderProduction(colony)}
 		<div id="colony-shipyard">${renderShipyard(colony)}</div>
 	`;
+	bindBestSites();
 	attachIndustryEvents(colony.bodyName);
 	bindShipyard(colony.bodyName);
 	bindGovernorPolicy(colony.bodyName);

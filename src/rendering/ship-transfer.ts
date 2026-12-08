@@ -1,11 +1,15 @@
 import * as THREE from "three";
 import { drainCompletedShipbuilds } from "../core/colonies";
 import { findAsteroidEntity, findBody, findByMesh, rebuildEntityMaps } from "../core/entities";
+import { addNotification } from "../core/notifications";
+import { resolveCrewDeploymentLimit } from "../core/ship-utils";
 import { gameWarn, restoreShipState, state } from "../core/state";
 import { commitTransferSim, completeTransferSim } from "../core/transfers";
 import { rngInt, seededRandom } from "../core/utils";
+import { ROLE_LAUNCH_GUIDANCE, ROLE_STANDING_ORDERS } from "../data/design-presets";
 import type { ShipStats } from "../data/ship-designs";
 import { orbitSpeed } from "../math/orbit";
+import { deriveOperationalProfile } from "../math/ship-design-calc";
 import { ENGINE_TYPES } from "../math/ship-physics";
 import { computeTransferKnots, predictOrbitalPosition } from "../math/transfer";
 import type {
@@ -309,8 +313,13 @@ function resolveShipConfigStats(
 		dryMassKg: design?.dryMassKg ?? defaultEngine.dryMassKg,
 		fuelCapacityKg: design?.fuelCapacityKg ?? config.fuelCapacityKg ?? 50_000,
 		maxSupplies: design?.maxSupplies ?? 100,
-		crewCount: design?.crewRequired || design?.crewCapacity || 50,
-		designStats: design && copyDesignStats(design),
+		crewCount: design?.crewRequired ?? design?.crewCapacity ?? 50,
+		designStats:
+			design &&
+			copyDesignStats({
+				...design,
+				operationalProfile: design.operationalProfile ?? deriveOperationalProfile(design, engineDesign),
+			}),
 	};
 }
 
@@ -326,6 +335,7 @@ function copyDesignStats(design: ShipStats): ShipStats {
 		accelG: design.accelG,
 		ispS: design.ispS,
 		armorHp: design.armorHp,
+		operationalProfile: design.operationalProfile,
 	};
 }
 
@@ -440,6 +450,7 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 		fuelCapacityKg: resolved.fuelCapacityKg,
 		// Ship state
 		shipState: "orbiting" as const,
+		burnMode: "cruise",
 		hostPlanetName: homePlanetData.name,
 		orbitA: homePlanetData.distance,
 		// Transfer fields (Hermite spline)
@@ -541,6 +552,8 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 	entry.tailLine = new THREE.Line(tailGeom, shipTailMat);
 	scene.add(entry.tailLine);
 
+	entry.crew.deploymentLimit = resolveCrewDeploymentLimit(entry);
+
 	// Snap ship to host planet's station-keeping orbit on creation
 	if (hostPlanetEntry) {
 		const pos = stationKeepingPosition(hostPlanetEntry, entry.angle);
@@ -555,28 +568,45 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 export function commissionCompletedShipbuilds(): ShipEntry[] {
 	const ships: ShipEntry[] = [];
 	for (const build of drainCompletedShipbuilds()) {
+		const role = state.shipDesigns.get(build.designId)?.role ?? "custom";
 		const ship = createShip({
 			name: build.name,
 			hostPlanetName: build.bodyName,
 			designId: build.designId,
 			initialFuelKg: build.fuelKg,
+			commandTree: {
+				entries: ROLE_STANDING_ORDERS[role].map((order) => ({
+					...order,
+					condition: { ...order.condition },
+				})),
+			},
 		});
-		if (ship) ships.push(ship);
+		if (!ship) continue;
+		ships.push(ship);
+		addNotification(
+			"ship-built",
+			`${ship.data.name} completed at ${ship.hostPlanetName}. ${ROLE_LAUNCH_GUIDANCE[role]}`,
+			{
+				shipName: ship.data.name,
+			},
+		);
 	}
 	return ships;
 }
 
 export function recreateSavedShips(saved: SavedStateData): void {
 	restoreShipState(saved, (ship) =>
-		createShip({
-			id: ship.id,
-			name: ship.name,
-			color: ship.color,
-			hostPlanetName: ship.hostPlanetName,
-			designId: ship.designId ?? undefined,
-			engineId: ship.engineId,
-			fuelCapacityKg: ship.fuelCapacityKg,
-		}),
+		ship.status === "lost"
+			? undefined
+			: createShip({
+					id: ship.id,
+					name: ship.name,
+					color: ship.color,
+					hostPlanetName: ship.hostPlanetName,
+					designId: ship.designId ?? undefined,
+					engineId: ship.engineId,
+					fuelCapacityKg: ship.fuelCapacityKg,
+				}),
 	);
 }
 
@@ -592,6 +622,7 @@ export function setOnTransferComplete(
 /** State-only transfer completion for background simulation. Does not update mesh position. */
 export function completeTransferState(entry: ShipEntry): void {
 	const targetBodyName = completeTransferSim(entry);
+	if (!targetBodyName) return;
 
 	entry.trail.count = 0;
 	entry.trail.head = 0;
@@ -602,6 +633,13 @@ export function completeTransferState(entry: ShipEntry): void {
 }
 
 export function completeTransfer(entry: ShipEntry, entryAngle = 0): void {
+	if (
+		!entry.transferTarget ||
+		entry.status ||
+		entry.maintenance.hullIntegrity <= 0 ||
+		entry.shipState !== "transferring"
+	)
+		return;
 	const transferTarget = entry.transferTarget ?? "";
 	completeTransferState(entry);
 	entry.angle = entryAngle;

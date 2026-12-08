@@ -11,7 +11,27 @@ export interface EngineSizeOption {
 	readonly fuelReductionPct: number;
 }
 
-export interface EngineTierDef {
+export interface OperationalHooks {
+	readonly wearMultiplier?: number;
+	readonly malfunctionMultiplier?: number;
+	readonly transitMalfunctionMultiplier?: number;
+	readonly deploymentDays?: number;
+	readonly crewMultiplier?: number;
+	readonly crewGCap?: number;
+	readonly boilOffPctPerDay?: number;
+	readonly selfRepairPctPerDay?: number;
+	readonly sensorSpeedBonus?: number;
+	readonly navFuelBonus?: number;
+	readonly malfDamageMultiplier?: number;
+	readonly neuralCopilot?: boolean;
+	readonly positronicBridge?: boolean;
+	readonly autonomousCore?: boolean;
+	readonly hibernation?: boolean;
+	readonly materials?: Readonly<Record<string, number>>;
+}
+
+export interface EngineTierDef extends OperationalHooks {
+	readonly auxPowerMultiplier?: number;
 	readonly id: string;
 	readonly name: string;
 	readonly baseAccelG: number;
@@ -52,6 +72,9 @@ export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 		baseIspS: 800_000,
 		baseMassPerHS: 70,
 		prerequisiteTech: "nuclear-pulse-engine",
+		wearMultiplier: 1.6,
+		malfunctionMultiplier: 1.35,
+		materials: { caritene: 1 },
 		powerOptions: STANDARD_POWER_OPTIONS,
 		sizeOptions: STANDARD_SIZE_OPTIONS,
 	},
@@ -62,6 +85,8 @@ export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 		baseIspS: 5_000_000,
 		baseMassPerHS: 40,
 		prerequisiteTech: "ion-drive",
+		auxPowerMultiplier: 4,
+		materials: { palladium: 2 },
 		powerOptions: STANDARD_POWER_OPTIONS,
 		sizeOptions: STANDARD_SIZE_OPTIONS,
 	},
@@ -72,6 +97,8 @@ export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 		baseIspS: 100_000_000,
 		baseMassPerHS: 50,
 		prerequisiteTech: "magneto-drive",
+		auxPowerMultiplier: 3,
+		materials: { nemorin: 2 },
 		powerOptions: STANDARD_POWER_OPTIONS,
 		sizeOptions: STANDARD_SIZE_OPTIONS,
 	},
@@ -82,6 +109,9 @@ export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 		baseIspS: 3_000_000,
 		baseMassPerHS: 75,
 		prerequisiteTech: "icf-drive",
+		wearMultiplier: 1.1,
+		malfunctionMultiplier: 1.1,
+		materials: { heliate: 1 },
 		powerOptions: STANDARD_POWER_OPTIONS,
 		sizeOptions: STANDARD_SIZE_OPTIONS,
 	},
@@ -92,6 +122,9 @@ export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 		baseIspS: 4_000_000,
 		baseMassPerHS: 80,
 		prerequisiteTech: "mcf-drive",
+		wearMultiplier: 1.15,
+		malfunctionMultiplier: 1.15,
+		materials: { heliate: 2 },
 		powerOptions: STANDARD_POWER_OPTIONS,
 		sizeOptions: STANDARD_SIZE_OPTIONS,
 	},
@@ -102,6 +135,9 @@ export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 		baseIspS: 6_000_000,
 		baseMassPerHS: 90,
 		prerequisiteTech: "plasma-drive",
+		wearMultiplier: 1.25,
+		malfunctionMultiplier: 1.2,
+		materials: { heliate: 3 },
 		powerOptions: STANDARD_POWER_OPTIONS,
 		sizeOptions: STANDARD_SIZE_OPTIONS,
 	},
@@ -175,9 +211,15 @@ export type ComponentCategory =
 	| "cargo-bay"
 	| "maintenance-bay"
 	| "sensor-suite"
-	| "armor";
+	| "armor"
+	| "life-support"
+	| "logistics"
+	| "computing";
 
-export interface ComponentDef {
+export interface ComponentDef extends OperationalHooks {
+	readonly transitDrawMW?: number;
+	readonly replenishmentMultiplier?: number;
+	readonly additionalTechs?: readonly string[];
 	readonly id: string;
 	readonly name: string;
 	readonly category: ComponentCategory;
@@ -227,23 +269,26 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		id: "reactor-compact",
 		name: "Compact Fission Reactor",
 		category: "reactor",
-		massKg: 700,
+		massKg: 600,
 		crewRequired: 2,
 		powerDrawMW: 0,
-		powerMW: 16,
-		fuelKgPerDay: 2,
+		powerMW: 12,
+		fuelKgPerDay: 8,
+		wearMultiplier: 1.3,
+		malfunctionMultiplier: 1.25,
 		prerequisiteTech: "compact-fission",
-		description: "More electrical output in less space, with lower fuel burn.",
+		description: "High output for its mass, with higher fuel burn and wear.",
 	},
 	{
 		id: "reactor-fusion",
+		materials: { heliate: 30 },
 		name: "Fusion Power Plant",
 		category: "reactor",
-		massKg: 1_400,
-		crewRequired: 4,
+		massKg: 1_500,
+		crewRequired: 6,
 		powerDrawMW: 0,
 		powerMW: 64,
-		fuelKgPerDay: 5,
+		fuelKgPerDay: 6,
 		prerequisiteTech: "fusion-power",
 		description: "High-output plant for fast drives and power-hungry suites.",
 	},
@@ -252,10 +297,12 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	{
 		id: "crew-small",
 		crewRequired: 0,
-		powerDrawMW: 0.5,
-		name: "Small Crew Quarters",
+		powerDrawMW: 0.25,
+		name: "Spartan Bunks",
 		category: "crew-quarters",
-		massKg: 1_000,
+		massKg: 400,
+		deploymentDays: 90,
+		crewGCap: 0.2,
 		description: "Compact bunk arrangements for a small crew complement.",
 		prerequisiteTech: null,
 		crewCapacity: 25,
@@ -270,6 +317,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		description: "Full-sized quarters with mess and recreation space.",
 		prerequisiteTech: null,
 		crewCapacity: 50,
+		deploymentDays: 180,
+		crewGCap: 0.25,
 	},
 	{
 		id: "crew-large",
@@ -281,6 +330,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		description: "Extended habitat module with closed-cycle life support for long missions.",
 		prerequisiteTech: "closed-cycle-life-support",
 		crewCapacity: 100,
+		deploymentDays: 270,
+		crewGCap: 0.25,
 	},
 
 	// Fuel Tanks
@@ -434,7 +485,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		description: "High-power synthetic aperture array capable of scanning deep subsurface deposits.",
 		prerequisiteTech: "deep-scan-array",
 		surveyLevel: 3,
-		surveySpeed: 1.75,
+		surveySpeed: 0.8,
 	},
 
 	// Armor
@@ -442,7 +493,7 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		id: "armor-light",
 		crewRequired: 0,
 		powerDrawMW: 0,
-		name: "Light Armor Plating",
+		name: "Light Shielding",
 		category: "armor",
 		massKg: 1_500,
 		description: "Advanced metallurgy composite panels providing basic hull reinforcement.",
@@ -453,14 +504,349 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		id: "armor-heavy",
 		crewRequired: 0,
 		powerDrawMW: 0,
-		name: "Heavy Armor Plating",
+		name: "Heavy Shielding",
 		category: "armor",
 		massKg: 3_000,
 		description: "Nano-manufactured high-density armor for ships operating in hostile environments.",
 		prerequisiteTech: "nano-manufacturing",
 		armorHp: 40,
+		materials: { caritene: 15 },
+	},
+	{
+		id: "reactor-breeder",
+		name: "Thorium Breeder",
+		category: "reactor",
+		massKg: 1600,
+		crewRequired: 3,
+		powerDrawMW: 0,
+		powerMW: 10,
+		fuelKgPerDay: 0.5,
+		wearMultiplier: 0.8,
+		malfunctionMultiplier: 0.65,
+		prerequisiteTech: "applied-physics",
+		description: "Heavy endurance plant for long deployments.",
+	},
+	{
+		id: "reactor-rtg",
+		name: "Radioisotope Power",
+		category: "reactor",
+		massKg: 400,
+		crewRequired: 0,
+		powerDrawMW: 0,
+		powerMW: 2.5,
+		fuelKgPerDay: 0,
+		wearMultiplier: 0.7,
+		malfunctionMultiplier: 0.35,
+		prerequisiteTech: "radioisotope-power",
+		description: "Low output, no upkeep fuel or operators.",
+	},
+	{
+		id: "reactor-sc-fusion",
+		name: "Superconducting Fusion",
+		category: "reactor",
+		massKg: 1100,
+		crewRequired: 4,
+		powerDrawMW: 0,
+		powerMW: 95,
+		fuelKgPerDay: 5,
+		wearMultiplier: 1.25,
+		malfunctionMultiplier: 1.45,
+		materials: {
+			heliate: 30,
+			nemorin: 35,
+		},
+		prerequisiteTech: "unified-field-theory",
+		description: "Peak output for its mass at the cost of reliability.",
+	},
+	{
+		id: "crew-crash-couches",
+		name: "Crash Couches",
+		category: "crew-quarters",
+		massKg: 2600,
+		crewRequired: 0,
+		crewCapacity: 50,
+		powerDrawMW: 1,
+		deploymentDays: 120,
+		crewGCap: 0.6,
+		prerequisiteTech: "fabrication-methods",
+		description: "High-G couches trade comfort and mass for safer burns.",
+	},
+	{
+		id: "inertial-compensator",
+		name: "Inertial Compensator",
+		category: "life-support",
+		massKg: 2200,
+		crewRequired: 0,
+		powerDrawMW: 0,
+		transitDrawMW: 14,
+		crewGCap: 2,
+		prerequisiteTech: "unified-field-theory",
+		description: "Cancel most thrust loads at high electrical cost in transit.",
+	},
+	{
+		id: "closed-loop-recycler",
+		name: "Closed-Loop Recycler",
+		category: "life-support",
+		massKg: 1200,
+		crewRequired: 0,
+		powerDrawMW: 2,
+		deploymentDays: 540,
+		malfunctionMultiplier: 1.1,
+		prerequisiteTech: "closed-cycle-life-support",
+		description: "Extends deployments at the cost of more equipment to maintain.",
+	},
+	{
+		id: "hibernation-bay",
+		name: "Hibernation Bay",
+		category: "life-support",
+		massKg: 2000,
+		crewRequired: 0,
+		powerDrawMW: 4,
+		hibernation: true,
+		transitMalfunctionMultiplier: 1.3,
+		materials: {
+			nemorin: 20,
+		},
+		prerequisiteTech: "crew-hibernation",
+		description: "The crew rests in transit, but the extra systems raise failure risk.",
+	},
+	{
+		id: "fuel-cryo",
+		name: "Cryo Fuel Tank",
+		category: "fuel-tank",
+		massKg: 1200,
+		crewRequired: 0,
+		powerDrawMW: 1.5,
+		fuelCapacityKg: 100000,
+		boilOffPctPerDay: 0.03,
+		materials: {
+			nemorin: 15,
+		},
+		prerequisiteTech: "supply-optimization",
+		description: "Light large tank that loses a little fuel every day.",
+	},
+	{
+		id: "replenishment-rig",
+		name: "Replenishment Rig",
+		category: "logistics",
+		massKg: 600,
+		crewRequired: 0,
+		powerDrawMW: 1,
+		replenishmentMultiplier: 3,
+		prerequisiteTech: "fleet-logistics",
+		description: "Triples fuel delivery to ships alongside.",
+	},
+	{
+		id: "sensor-wide-field",
+		name: "Wide-Field Array",
+		category: "sensor-suite",
+		massKg: 500,
+		crewRequired: 2,
+		powerDrawMW: 7,
+		surveyLevel: 1,
+		sensorSpeedBonus: 2,
+		materials: {
+			palladium: 8,
+		},
+		prerequisiteTech: "predictive-analysis",
+		description: "Fast wide-area coverage, surface deposits only.",
+	},
+	{
+		id: "sensor-neural-copilot",
+		name: "Neural Survey Copilot",
+		category: "sensor-suite",
+		massKg: 450,
+		crewRequired: 2,
+		powerDrawMW: 6,
+		surveyLevel: 2,
+		sensorSpeedBonus: 1.2,
+		neuralCopilot: true,
+		prerequisiteTech: "predictive-analysis",
+		additionalTechs: ["basic-automation"],
+		description: "Applies the named captain’s survey skill twice without increasing scan depth.",
+	},
+	{
+		id: "sensor-cryo-optics",
+		name: "Cryo Optics",
+		category: "sensor-suite",
+		massKg: 650,
+		crewRequired: 3,
+		powerDrawMW: 3,
+		surveyLevel: 2,
+		sensorSpeedBonus: 1.65,
+		malfunctionMultiplier: 1.4,
+		materials: {
+			nemorin: 15,
+		},
+		prerequisiteTech: "sensor-theory",
+		description: "Fast, low-power optics with a fragile cryogenic loop.",
+	},
+	{
+		id: "nanomatrix-skin",
+		name: "Nanomatrix Self-Repair Skin",
+		category: "maintenance-bay",
+		massKg: 900,
+		crewRequired: 0,
+		powerDrawMW: 3,
+		selfRepairPctPerDay: 0.5,
+		prerequisiteTech: "nano-manufacturing",
+		description: "Burns fuel to mend hull on station, but cannot undo wear.",
+	},
+	{
+		id: "nav-coprocessor",
+		name: "Nav Co-processor",
+		category: "computing",
+		massKg: 180,
+		crewRequired: 0,
+		powerDrawMW: 2,
+		navFuelBonus: 0.1,
+		materials: {
+			palladium: 8,
+		},
+		prerequisiteTech: "applied-physics",
+		description: "More efficient burns, at the cost of power and Palladium.",
+	},
+	{
+		id: "diagnostic-coprocessor",
+		name: "Diagnostic Co-processor",
+		category: "computing",
+		massKg: 150,
+		crewRequired: 0,
+		powerDrawMW: 1.5,
+		malfDamageMultiplier: 0.75,
+		prerequisiteTech: "applied-physics",
+		description: "Limits hull damage when equipment fails.",
+	},
+	{
+		id: "automation-suite",
+		name: "Automation Suite",
+		category: "computing",
+		massKg: 250,
+		crewRequired: 0,
+		powerDrawMW: 3,
+		crewMultiplier: 0.6,
+		malfunctionMultiplier: 1.25,
+		prerequisiteTech: "basic-automation",
+		description: "Cuts non-bridge staff by 40%; more systems can fail.",
+	},
+	{
+		id: "bridge-positronic",
+		name: "Three Laws Positronic Bridge",
+		category: "computing",
+		massKg: 700,
+		crewRequired: 0,
+		powerDrawMW: 5,
+		positronicBridge: true,
+		materials: {
+			palladium: 12,
+		},
+		prerequisiteTech: "basic-automation",
+		additionalTechs: ["applied-physics"],
+		description:
+			"Fixed bridge skills and maximum caution. Human crew outside the bridge still need shore leave.",
+	},
+	{
+		id: "autonomous-ai-core",
+		name: "Autonomous AI Core",
+		category: "computing",
+		massKg: 850,
+		crewRequired: 0,
+		powerDrawMW: 12,
+		autonomousCore: true,
+		malfunctionMultiplier: 1.6,
+		materials: {
+			nemorin: 25,
+			palladium: 15,
+		},
+		prerequisiteTech: "ship-ai",
+		description: "Runs every station unmanned; power-hungry and failure-prone.",
 	},
 ];
+
+export type HullMaterialId =
+	| "steel"
+	| "titanium"
+	| "carbon-composite"
+	| "caritene-lattice"
+	| "terminus-miniaturized";
+
+export interface HullMaterialDef extends OperationalHooks {
+	readonly id: HullMaterialId;
+	readonly name: string;
+	readonly prerequisiteTech: string | null;
+	readonly massMultiplier: number;
+	readonly systemPowerMultiplier: number;
+	readonly bpMultiplier: number;
+	/** Structural bill in kg per 1,000 kg of dry mass; electronics are billed separately. */
+	readonly materials: Readonly<Record<string, number>>;
+}
+
+export const HULL_MATERIALS: readonly HullMaterialDef[] = [
+	{
+		id: "steel",
+		name: "Steel-Aluminium",
+		prerequisiteTech: null,
+		massMultiplier: 1,
+		systemPowerMultiplier: 1,
+		bpMultiplier: 1,
+		materials: { iron: 200, aluminum: 50 },
+	},
+	{
+		id: "titanium",
+		name: "Titanium Alloy",
+		prerequisiteTech: "advanced-metallurgy",
+		massMultiplier: 0.92,
+		systemPowerMultiplier: 1,
+		bpMultiplier: 1,
+		wearMultiplier: 0.85,
+		materials: { titanium: 200, aluminum: 25 },
+	},
+	{
+		id: "carbon-composite",
+		name: "Carbon Composite",
+		prerequisiteTech: "fabrication-methods",
+		massMultiplier: 0.8,
+		systemPowerMultiplier: 1,
+		bpMultiplier: 1,
+		wearMultiplier: 1.55,
+		materials: { carbon: 180 },
+	},
+	{
+		id: "caritene-lattice",
+		name: "Caritene Lattice",
+		prerequisiteTech: "nano-manufacturing",
+		massMultiplier: 1.08,
+		systemPowerMultiplier: 1,
+		bpMultiplier: 1,
+		wearMultiplier: 0.55,
+		malfunctionMultiplier: 0.85,
+		materials: { iron: 120, caritene: 12 },
+	},
+	{
+		id: "terminus-miniaturized",
+		name: "Terminus Miniaturized",
+		prerequisiteTech: "miniaturization",
+		massMultiplier: 0.65,
+		systemPowerMultiplier: 0.75,
+		bpMultiplier: 1.5,
+		materials: { palladium: 25 },
+	},
+];
+
+export function getHullMaterial(id?: HullMaterialId): HullMaterialDef {
+	return HULL_MATERIALS.find((material) => material.id === id) ?? HULL_MATERIALS[0];
+}
+
+export function isComponentUnlocked(def: ComponentDef, techs: ReadonlySet<string>): boolean {
+	return (
+		(def.prerequisiteTech === null || techs.has(def.prerequisiteTech)) &&
+		(def.additionalTechs?.every((id) => techs.has(id)) ?? true)
+	);
+}
+
+export function isBridge(def: ComponentDef): boolean {
+	return def.category === "bridge" || !!def.positronicBridge || !!def.autonomousCore;
+}
 
 export function getUnlockedEngineTiers(researchedTechs: ReadonlySet<string>): EngineTierDef[] {
 	return ENGINE_TIER_DEFS.filter(
@@ -469,9 +855,7 @@ export function getUnlockedEngineTiers(researchedTechs: ReadonlySet<string>): En
 }
 
 export function getUnlockedComponents(researchedTechs: ReadonlySet<string>): ComponentDef[] {
-	return COMPONENT_DEFS.filter(
-		(c) => c.prerequisiteTech === null || researchedTechs.has(c.prerequisiteTech),
-	);
+	return COMPONENT_DEFS.filter((c) => isComponentUnlocked(c, researchedTechs));
 }
 
 export function findEngineTier(tierId: string): EngineTierDef | undefined {

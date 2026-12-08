@@ -1,11 +1,13 @@
-import { computeComponentOperations } from "../math/ship-design-calc";
-import { ENGINE_TYPES } from "../math/ship-physics";
+import { crewDeploymentDays } from "../data/research";
+import { deriveOperationalProfile, getPassengerGCap } from "../math/ship-design-calc";
+import { ENGINE_TYPES, stationFuelUse } from "../math/ship-physics";
 import type {
 	AppState,
 	Commander,
 	FleetState,
 	OfficerSkills,
 	OfficerState,
+	OperationalProfile,
 	ShipEntry,
 	ShipPhysicsState,
 } from "../types";
@@ -18,12 +20,49 @@ const ACTING_COMMANDER: Readonly<Commander> & { skills: Readonly<OfficerSkills> 
 	skills: Object.freeze({ navigation: 0, survey: 0, engineering: 0, leadership: 0 }),
 });
 
+const POSITRONIC_COMMANDER = Object.freeze({
+	caution: 1,
+	initiative: 0.15,
+	experience: 0,
+	skills: Object.freeze({ navigation: 0.15, survey: 0.15, engineering: 0.15, leadership: 0.15 }),
+});
+
+export function resolveOperationalProfile(ship: ShipEntry): OperationalProfile | undefined {
+	const snapshot = ship.designStats?.operationalProfile;
+	if (snapshot) return snapshot;
+	const design = state.shipDesigns.get(ship.designId ?? "");
+	return (
+		design &&
+		(design.operationalProfile ??
+			deriveOperationalProfile(design, state.engineDesigns.get(design.engineDesignId)))
+	);
+}
+
+export function shipUsesCrewMorale(ship: ShipEntry): boolean {
+	return ship.crew.count !== 0;
+}
+
+export function resolveCrewDeploymentLimit(ship: ShipEntry): number {
+	return crewDeploymentDays(
+		ship.crew.count,
+		resolveOperationalProfile(ship)?.deploymentDays ?? 180,
+		state.researchedTechs,
+	);
+}
+
+export function getCrewDaysAway(ship: ShipEntry, time: number): number {
+	return Math.max(0, time - ship.crew.lastShoreLeave - (ship.crew.hibernationDaysSaved ?? 0));
+}
+
 export function resolveAssignedCaptain(
 	ship: ShipEntry,
 	game: Pick<AppState, "officers"> = state,
 ): OfficerState | undefined {
+	if (ship.crew.count === 0 || resolveOperationalProfile(ship)?.positronicBridge) return undefined;
 	const officer = ship.captainId ? game.officers.get(ship.captainId) : undefined;
-	return officer?.assignment?.kind === "ship" && officer.assignment.shipName === ship.data.name
+	return !officer?.deceased &&
+		officer?.assignment?.kind === "ship" &&
+		officer.assignment.shipName === ship.data.name
 		? officer
 		: undefined;
 }
@@ -41,7 +80,8 @@ export function resolveFleetCaptain(
 	game: Pick<AppState, "officers"> = state,
 ): OfficerState | undefined {
 	const officer = game.officers.get(fleet.captainId ?? "");
-	return officer?.rank === "commodore" &&
+	return !officer?.deceased &&
+		officer?.rank === "commodore" &&
 		officer.assignment?.kind === "fleet" &&
 		officer.assignment.fleetId === fleet.id
 		? officer
@@ -75,6 +115,8 @@ export function resolveCommander(
 	ship: ShipEntry,
 	game: Pick<AppState, "officers"> & Partial<Pick<AppState, "fleets">> = state,
 ) {
+	if (resolveOperationalProfile(ship)?.positronicBridge) return POSITRONIC_COMMANDER;
+	if (ship.crew.count === 0) return ACTING_COMMANDER;
 	const captain = resolveAssignedCaptain(ship, game) ?? ACTING_COMMANDER;
 	const fleet = game.fleets && joinedFleet(ship, { fleets: game.fleets });
 	if (!fleet?.captainId) return captain;
@@ -92,20 +134,48 @@ export function resolveCommander(
 	};
 }
 
+export function getStationFuelUse(
+	ship: ShipEntry,
+	days: number,
+	atColony: boolean,
+	active: boolean,
+) {
+	const profile = resolveOperationalProfile(ship);
+	const plantBurn = (profile?.reactorFuelKgPerDay ?? 0) / Math.max(0.01, state.fuelBurnMultiplier);
+	const stationBurn = (active ? 0.001 : 0.0005) * ship.fuelCapacityKg;
+	return stationFuelUse(
+		days,
+		profile?.boilOffPctPerDay ?? 0,
+		atColony ? 0 : stationBurn + plantBurn,
+	);
+}
+
+function transferGCap(ship: ShipEntry, profile?: OperationalProfile): number | undefined {
+	if (ship.crew.count !== 0) return profile?.effectiveCrewGCap ?? undefined;
+	if (!ship.passengers?.length) return undefined;
+	const design = state.shipDesigns.get(ship.designId ?? "");
+	return getPassengerGCap(design?.components ?? [], ship.passengers.length);
+}
+
 export function resolveShipPhysics(ship: ShipEntry, fleetLeg = false): ShipPhysicsState {
 	const navigationMod = 1 - resolveCommander(ship).skills.navigation;
 	const fleet = fleetLeg ? joinedFleet(ship, state) : undefined;
 	const opBurnFactor = fleet ? 1 - getFleetCoordination(fleet) : 1;
 	const design = ship.designId ? state.shipDesigns.get(ship.designId) : undefined;
-	if (design) {
-		const engineDesign = state.engineDesigns.get(design.engineDesignId);
+	const profile = resolveOperationalProfile(ship);
+	if (design || ship.designStats) {
+		const engineDesign = design && state.engineDesigns.get(design.engineDesignId);
+		const stats = ship.designStats ?? design;
 		return {
 			fuelKg: ship.fuelKg,
 			dryMassKg: ship.dryMassKg,
-			accelG: ship.designStats?.accelG ?? design.accelG,
-			ispS: ship.designStats?.ispS ?? design.ispS,
+			accelG: stats?.accelG ?? 0,
+			ispS: stats?.ispS ?? 0,
 			fuelMod: (engineDesign?.fuelMod ?? 1) * navigationMod,
-			opBurnKgPerDay: computeComponentOperations(design.components).reactorFuelKgPerDay,
+			opBurnKgPerDay: profile?.reactorFuelKgPerDay ?? 0,
+			crewGCap: transferGCap(ship, profile),
+			boilOffPctPerDay: profile?.boilOffPctPerDay,
+			navFuelBonus: profile?.navFuelBonus,
 			...(opBurnFactor !== 1 && { opBurnFactor }),
 		};
 	}
@@ -122,8 +192,8 @@ export function resolveShipPhysics(ship: ShipEntry, fleetLeg = false): ShipPhysi
 
 export function resolveShipSurveyProfile(ship: ShipEntry): { level: number; speedMult: number } {
 	if (!ship.designId) return { level: 1, speedMult: 1 };
-	const design = state.shipDesigns.get(ship.designId);
-	return design ? computeComponentOperations(design.components).survey : { level: 0, speedMult: 1 };
+	const profile = resolveOperationalProfile(ship);
+	return { level: profile?.surveyLevel ?? 0, speedMult: profile?.sensorSpeedBonus ?? 1 };
 }
 
 export function resolveShipSensorLevel(ship: ShipEntry): number {
@@ -143,11 +213,14 @@ export function getSurveyDuration(
 	const logRatio = Math.log10(Math.max(mass, minMass) / minMass);
 	const maxLog = Math.log10(EARTH_MASS_KG / minMass);
 	const base = Math.max(1, Math.round(1 + (logRatio / maxLog) * 39));
-	const morale = Math.max(10, ship.crew.morale) / 100;
+	const morale = shipUsesCrewMorale(ship) ? Math.max(10, ship.crew.morale) / 100 : 1;
 	const hull = Math.max(10, ship.maintenance.hullIntegrity) / 100;
 	const levelMultiplier = 3 ** (targetLevel - 1);
 	const { speedMult } = resolveShipSurveyProfile(ship);
-	const captainSpeedMult = 1 + resolveCommander(ship).skills.survey;
+	const copilotSkill = resolveOperationalProfile(ship)?.neuralCopilot
+		? (resolveAssignedCaptain(ship)?.skills.survey ?? 0)
+		: 0;
+	const captainSpeedMult = 1 + resolveCommander(ship).skills.survey + copilotSkill;
 	return Math.max(
 		1,
 		Math.ceil(

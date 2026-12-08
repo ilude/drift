@@ -2,6 +2,7 @@
 // Uses km/kg/s internally; accepts AU at boundaries
 
 import type {
+	BurnMode,
 	EngineType,
 	FuelCostResult,
 	HohmannDeltaVResult,
@@ -17,6 +18,10 @@ export const G_ACCEL: number = 9.80665; // m/s², standard gravity
 
 // Sun's gravitational parameter in km³/s²
 const MU_SUN_KM3S2: number = 1.32712440018e11;
+
+export function burnAcceleration(cruiseG: number, mode: BurnMode): number {
+	return cruiseG * (mode === "sprint" ? 1.5 : 1);
+}
 
 // --- Conversions ---
 
@@ -227,18 +232,21 @@ export function findAffordableAccelG(
 	minAccelG = MIN_THROTTLE_G,
 	opBurnKgPerDay = 0,
 	opBurnFactor = 1,
+	adjustCost: (cost: FuelCostResult) => FuelCostResult = (cost) => cost,
 ): ThrottleResult | null {
 	const cost = (accelG: number) =>
-		computeTotalFuelCost(
-			distKm,
-			accelG,
-			ispS,
-			dryMassKg,
-			fuelCapacityKg,
-			opBurnMultiplier,
-			fuelMod,
-			opBurnKgPerDay,
-			opBurnFactor,
+		adjustCost(
+			computeTotalFuelCost(
+				distKm,
+				accelG,
+				ispS,
+				dryMassKg,
+				fuelCapacityKg,
+				opBurnMultiplier,
+				fuelMod,
+				opBurnKgPerDay,
+				opBurnFactor,
+			),
 		);
 	const at = (accelG: number) => ({ accelG, ...cost(accelG) });
 	if (!Number.isFinite(maxAccelG) || maxAccelG <= 0 || minAccelG <= 0 || !(fuelBudgetKg >= 0))
@@ -261,24 +269,75 @@ export function findAffordableAccelG(
 
 type LegState = ShipPhysicsState & { fuelCapacityKg: number };
 
+function maxLegAccel(ship: LegState): number {
+	return Math.min(ship.accelG, ship.crewGCap ?? Infinity);
+}
+
+function adjustLegCost(cost: FuelCostResult, ship: LegState): FuelCostResult {
+	const navFactor = 1 - (ship.navFuelBonus ?? 0);
+	const exposure = ((ship.boilOffPctPerDay ?? 0) * cost.transferDays) / 100;
+	if (exposure === 0 && navFactor === 1) return cost;
+	// Integrate boil-off as the transfer budget is also draining.
+	const lostFraction = -Math.expm1(-exposure);
+	const burnFactor = navFactor * (exposure > 0 ? lostFraction / exposure : 1);
+	const rocketFuelKg = cost.rocketFuelKg * burnFactor;
+	const opBurnKg = cost.opBurnKg * burnFactor + ship.fuelKg * lostFraction;
+	return { ...cost, rocketFuelKg, opBurnKg, totalFuelKg: rocketFuelKg + opBurnKg };
+}
+
+export function quoteTransferLeg(
+	distKm: number,
+	ship: LegState,
+	opBurnMultiplier = 1,
+): FuelCostResult {
+	const cost = computeTotalFuelCost(
+		distKm,
+		maxLegAccel(ship),
+		ship.ispS,
+		ship.dryMassKg,
+		ship.fuelCapacityKg,
+		opBurnMultiplier,
+		ship.fuelMod,
+		ship.opBurnKgPerDay,
+		ship.opBurnFactor,
+	);
+	return adjustLegCost(cost, ship);
+}
+
 export function planTransferLeg(
 	distKm: number,
 	ship: LegState,
 	opBurnMultiplier = 1,
+	fuelBudgetKg = ship.fuelKg,
 ): ThrottleResult | null {
 	return findAffordableAccelG(
 		distKm,
 		ship.ispS,
 		ship.dryMassKg,
 		ship.fuelCapacityKg,
-		ship.accelG,
-		ship.fuelKg,
+		maxLegAccel(ship),
+		fuelBudgetKg,
 		opBurnMultiplier,
 		ship.fuelMod,
 		MIN_THROTTLE_G,
 		ship.opBurnKgPerDay,
 		ship.opBurnFactor,
+		(cost) => adjustLegCost(cost, ship),
 	);
+}
+
+/** Fuel follows dF/dt = -boilOff * F - burn while holding station. */
+export function stationFuelUse(days: number, boilOffPctPerDay: number, burnKgPerDay: number) {
+	const boilOff = boilOffPctPerDay / 100;
+	const exposure = -boilOff * days;
+	return {
+		retainedFraction: Math.exp(exposure),
+		burnedKg: burnKgPerDay * (boilOff ? -Math.expm1(exposure) / boilOff : days),
+	};
+}
+
+export function fuelAfterStation(fuelKg: number, use: ReturnType<typeof stationFuelUse>): number {
+	return Math.max(0, fuelKg * use.retainedFraction - use.burnedKg);
 }
 
 /** Reserve enough fuel to make the return leg before choosing the outbound throttle. */
@@ -287,18 +346,22 @@ export function planRoundTrip(
 	returnKm: number,
 	ship: LegState,
 	opBurnMultiplier = 1,
+	stationUse = { retainedFraction: 1, burnedKg: 0 },
 ) {
 	const fastest = planTransferLeg(outboundKm, ship, opBurnMultiplier);
 	if (!fastest) return null;
-	const planReturn = (spent: number) =>
-		planTransferLeg(returnKm, { ...ship, fuelKg: ship.fuelKg - spent }, opBurnMultiplier);
+	const planReturn = (spent: number) => {
+		const fuelKg = fuelAfterStation(ship.fuelKg - spent, stationUse);
+		return planTransferLeg(returnKm, { ...ship, fuelKg }, opBurnMultiplier);
+	};
 	const returnLeg = planReturn(fastest.totalFuelKg);
 	if (returnLeg) return { outbound: fastest, returnLeg, outboundBudgetKg: ship.fuelKg };
 
-	const returnCost = (accelG: number) =>
-		computeTotalFuelCost(
+	// Convert a return leg's burn into the stock needed before its boil-off.
+	const returnStock = (g: number) => {
+		const cost = computeTotalFuelCost(
 			returnKm,
-			accelG,
+			g,
 			ship.ispS,
 			ship.dryMassKg,
 			ship.fuelCapacityKg,
@@ -307,17 +370,16 @@ export function planRoundTrip(
 			ship.opBurnKgPerDay,
 			ship.opBurnFactor,
 		);
-	const reserveAccelG = minimumFuelAccel(
-		returnCost,
-		Math.min(ship.accelG, MIN_THROTTLE_G),
-		ship.accelG,
-	);
-	const outboundBudgetKg = ship.fuelKg - returnCost(reserveAccelG).totalFuelKg;
-	const outbound = planTransferLeg(
-		outboundKm,
-		{ ...ship, fuelKg: outboundBudgetKg },
-		opBurnMultiplier,
-	);
+		const exposure = ((ship.boilOffPctPerDay ?? 0) * cost.transferDays) / 100;
+		const factor = exposure > 0 ? Math.expm1(exposure) / exposure : 1;
+		return { ...cost, totalFuelKg: cost.totalFuelKg * (1 - (ship.navFuelBonus ?? 0)) * factor };
+	};
+	const maxAccel = maxLegAccel(ship);
+	const reserveAccelG = minimumFuelAccel(returnStock, Math.min(maxAccel, MIN_THROTTLE_G), maxAccel);
+	const requiredAtArrival =
+		(returnStock(reserveAccelG).totalFuelKg + stationUse.burnedKg) / stationUse.retainedFraction;
+	const outboundBudgetKg = ship.fuelKg - requiredAtArrival;
+	const outbound = planTransferLeg(outboundKm, ship, opBurnMultiplier, outboundBudgetKg);
 	if (!outbound) return null;
 	const slowerReturn = planReturn(outbound.totalFuelKg);
 	return slowerReturn ? { outbound, returnLeg: slowerReturn, outboundBudgetKg } : null;

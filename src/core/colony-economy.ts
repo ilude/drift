@@ -1,13 +1,17 @@
+import { getHarshTraining } from "../math/site";
 import type {
 	ColonyInstallationId,
 	ColonyInstallations,
 	ColonyState,
 	ColonyWorkforce,
+	MineralProject,
 } from "../types";
 
 const WORKFORCE_RATIO = 0.45;
 const SCHOOL_SUPPLIES_PER_DAY = 25;
 const SUPPLY_CONSUMPTION_RATE = 0.001;
+const EARTH_CIVILIAN_AGRICULTURE = 4.999e9;
+const HYDROPONICS_SUPPLIES_PER_DAY = 600;
 
 export interface ConstructionDefinition {
 	id: ColonyInstallationId;
@@ -15,6 +19,7 @@ export interface ConstructionDefinition {
 	bpCost: number;
 	description: string;
 	resourceCost?: Record<string, number>;
+	prerequisiteTech?: string;
 }
 
 export const CONSTRUCTION_DEFS: ConstructionDefinition[] = [
@@ -97,6 +102,14 @@ export const CONSTRUCTION_DEFS: ConstructionDefinition[] = [
 		resourceCost: { iron: 800, copper: 300, aluminum: 200, silicon: 150 },
 	},
 	{
+		id: "hydroponics",
+		name: "Hydroponics",
+		bpCost: 80,
+		description: "Produces 600 strategic supplies/day at full staffing.",
+		resourceCost: { iron: 200, aluminum: 100, silicon: 50 },
+		prerequisiteTech: "basic-hydroponics",
+	},
+	{
 		id: "fuel-refinery",
 		name: "Fuel Refinery",
 		bpCost: 100,
@@ -118,42 +131,46 @@ export const INSTALLATION_KEYS: Record<ColonyInstallationId, keyof ColonyInstall
 	"automated-mine": "automatedMine",
 	"mass-driver": "massDriver",
 	"fuel-refinery": "fuelRefinery",
+	hydroponics: "hydroponics",
 };
 
 export const INSTALLATION_WORKERS: Record<keyof ColonyInstallations, number> = {
 	constructionFactory: 50_000,
 	repairYard: 50_000,
-	fuelDepot: 25_000,
+	fuelDepot: 0,
 	mine: 50_000,
 	lab: 100_000,
 	school: 25_000,
 	academy: 50_000,
-	storage: 10_000,
+	storage: 0,
 	shipyard: 250_000,
 	automatedMine: 0,
-	massDriver: 10_000,
+	massDriver: 0,
 	fuelRefinery: 50_000,
+	hydroponics: 2_000,
 };
 
-export function computeColonyWorkforce(colony: ColonyState): ColonyWorkforce {
-	const availableWorkers = Math.floor(colony.population * WORKFORCE_RATIO * colony.habitability);
-	const usedWorkers =
-		colony.installations.constructionFactory * INSTALLATION_WORKERS.constructionFactory +
-		colony.installations.repairYard * INSTALLATION_WORKERS.repairYard +
-		colony.installations.fuelDepot * INSTALLATION_WORKERS.fuelDepot +
-		colony.installations.mine * INSTALLATION_WORKERS.mine +
-		colony.installations.lab * INSTALLATION_WORKERS.lab +
-		colony.installations.school * INSTALLATION_WORKERS.school +
-		colony.installations.academy * INSTALLATION_WORKERS.academy +
-		colony.installations.storage * INSTALLATION_WORKERS.storage +
-		colony.installations.shipyard * INSTALLATION_WORKERS.shipyard +
-		(colony.installations.fuelRefinery ?? 0) * INSTALLATION_WORKERS.fuelRefinery;
+export function normalizeInstallations(installations: ColonyInstallations): ColonyInstallations {
+	const normalized = { ...installations };
+	for (const key of Object.values(INSTALLATION_KEYS)) normalized[key] ??= 0;
+	return normalized;
+}
+
+export function computeColonyWorkforce(
+	colony: ColonyState,
+	habitability = colony.habitability,
+): ColonyWorkforce {
+	const availableWorkers = Math.floor(colony.population * WORKFORCE_RATIO * habitability);
+	const usedWorkers = Object.values(INSTALLATION_KEYS).reduce(
+		(total, key) => total + (colony.installations[key] ?? 0) * INSTALLATION_WORKERS[key],
+		0,
+	);
 	const staffingRatio =
 		usedWorkers <= 0 ? 1 : Math.max(0, Math.min(1, availableWorkers / usedWorkers));
 	return {
 		totalPopulation: colony.population,
 		workforceRatio: WORKFORCE_RATIO,
-		habitability: colony.habitability,
+		habitability,
 		availableWorkers,
 		usedWorkers,
 		staffingRatio,
@@ -168,17 +185,195 @@ export function computeSupplyDrain(
 	return population * SUPPLY_CONSUMPTION_RATE * supplyMultiplier * simDtDays;
 }
 
-export function getColonyDailySupplyDrain(colony: ColonyState, supplyMultiplier: number): number {
+export interface ColonyEnvironment {
+	habitability?: number;
+	supplyUpkeep?: number;
+}
+
+export function getColonyDailySupplyDrain(
+	colony: ColonyState,
+	supplyMultiplier: number,
+	{ habitability = colony.habitability, supplyUpkeep = 1 }: ColonyEnvironment = {},
+): number {
+	if (colony.population <= 0) return 0;
+	const dependentPopulation =
+		colony.bodyName === "Earth"
+			? Math.max(0, colony.population - EARTH_CIVILIAN_AGRICULTURE)
+			: colony.population / Math.max(0.1, habitability);
 	return (
-		computeSupplyDrain(colony.population, supplyMultiplier, 1) +
-		colony.installations.school * SCHOOL_SUPPLIES_PER_DAY * supplyMultiplier
+		computeSupplyDrain(dependentPopulation, supplyMultiplier, 1) * supplyUpkeep +
+		((colony.installations.school ?? 0) * SCHOOL_SUPPLIES_PER_DAY +
+			(colony.installations.academy ?? 0) * getHarshTraining(habitability).extraSuppliesPerAcademy) *
+			supplyMultiplier
 	);
+}
+
+export function computeColonySupplies(
+	colony: ColonyState,
+	supplyMultiplier: number,
+	environment: ColonyEnvironment = {},
+) {
+	const consumption = getColonyDailySupplyDrain(colony, supplyMultiplier, environment);
+	// Production does not depend on reserve-based quality, so recovery is possible at zero stock.
+	const production =
+		(colony.installations.hydroponics ?? 0) *
+		HYDROPONICS_SUPPLIES_PER_DAY *
+		computeColonyWorkforce(colony, environment.habitability).staffingRatio;
+	const net = production - consumption;
+	const deficit = Math.max(0, -net);
+	return {
+		production,
+		consumption,
+		net,
+		deficit,
+		runway: deficit > 0 ? colony.stockpile.supplies / deficit : Infinity,
+	};
+}
+
+export interface ProductionDefinition {
+	id: string;
+	name: string;
+	bpCost: number;
+	description: string;
+	resourceCost: Record<string, number>;
+	massKg: number;
+	installation?: keyof ColonyInstallations;
+	prerequisiteTech?: string;
+}
+
+export const PRODUCTION_DEFS: readonly ProductionDefinition[] = [
+	{
+		id: "flat-outpost-kit",
+		name: "Outpost Kit",
+		bpCost: 120,
+		massKg: 2_000,
+		description: "Founds an unmanned outpost with one storage installation.",
+		resourceCost: { iron: 400, aluminum: 200, copper: 100 },
+	},
+	{
+		id: "flat-habitat-pod",
+		name: "Habitat Pod",
+		bpCost: 150,
+		massKg: 4_000,
+		description:
+			"Transfers 250,000 settlers + starter supplies to populate an outpost, unlocking staffed labs, yards, refineries, governors, and academies",
+		resourceCost: { iron: 500, aluminum: 300, copper: 150 },
+	},
+	{
+		id: "flat-hydroponics",
+		name: "Hydroponics (flat-packed)",
+		bpCost: 80,
+		massKg: 500,
+		description: "Produces strategic supplies at a staffed colony.",
+		resourceCost: { iron: 200, aluminum: 100, silicon: 50 },
+		installation: "hydroponics",
+		prerequisiteTech: "basic-hydroponics",
+	},
+	{
+		id: "flat-refinery",
+		name: "Fuel Refinery (flat-packed)",
+		bpCost: 100,
+		massKg: 500,
+		description: "Converts methane into ship fuel at a staffed colony.",
+		resourceCost: { iron: 400, copper: 150, methane: 200 },
+		installation: "fuelRefinery",
+	},
+	{
+		id: "flat-mine",
+		massKg: 500,
+		installation: "automatedMine",
+		name: "Automated Mine (flat-packed)",
+		bpCost: 100,
+		description: "Flat-packed automated mine for deployment at remote bodies.",
+		resourceCost: { iron: 300, copper: 100, aluminum: 50 },
+	},
+	{
+		id: "flat-mass-driver",
+		massKg: 500,
+		installation: "massDriver",
+		name: "Mass Driver (flat-packed)",
+		bpCost: 150,
+		description: "Flat-packed mass driver for launching resources to other colonies.",
+		resourceCost: { iron: 500, copper: 200, aluminum: 100, silicon: 50 },
+	},
+	{
+		id: "flat-fuel-depot",
+		massKg: 500,
+		installation: "fuelDepot",
+		name: "Fuel Depot (flat-packed)",
+		bpCost: 80,
+		description: "Flat-packed fuel depot for remote refueling.",
+		resourceCost: { iron: 300, copper: 100, aluminum: 50 },
+	},
+];
+
+export function getProductionDef(itemId: string): ProductionDefinition | undefined {
+	const id = itemId === "flat-automated-mine" ? "flat-mine" : itemId;
+	return PRODUCTION_DEFS.find((entry) => entry.id === id);
 }
 
 export function getConstructionDef(installationId: ColonyInstallationId): ConstructionDefinition {
 	const def = CONSTRUCTION_DEFS.find((entry) => entry.id === installationId);
 	if (!def) throw new Error(`Unknown construction installation: ${installationId}`);
 	return def;
+}
+
+/** One project's material settlement and affordable work for this tick, without mutation. */
+export function planMineralSpend(
+	project: MineralProject,
+	stock: Readonly<Record<string, number>>,
+	allocatedBp: number,
+) {
+	const remaining = Math.max(0, project.totalBp - project.progressBp);
+	const requestedBp = Math.min(remaining, allocatedBp);
+	const bill = Object.entries(project.resourceCost).map(([id, total]) => {
+		const perBp = project.totalBp > 0 ? total / project.totalBp : 0;
+		const due = remaining === 0 ? total : perBp * project.progressBp;
+		const debt = Math.max(0, due - (project.consumed[id] ?? 0));
+		return { id, perBp, debt, total, available: Math.max(0, stock[id] ?? 0) };
+	});
+	let debtFraction = 1;
+	let bp = requestedBp;
+	let limiting: string | undefined;
+	for (const { id, perBp, debt, available, total } of bill) {
+		// Repeated fractional debits can accumulate sub-microgram roundoff.
+		// Allow that residue in affordability, never in the actual debit.
+		const tolerance = total * 1e-10;
+		const paidFraction = debt > available + tolerance ? available / debt : 1;
+		if (paidFraction < debtFraction) {
+			debtFraction = paidFraction;
+			limiting = id;
+		}
+		const affordable =
+			perBp > 0 && debt + bp * perBp > available + tolerance
+				? Math.max(0, (available - debt) / perBp)
+				: bp;
+		if (affordable < bp) {
+			bp = affordable;
+			if (debtFraction === 1) limiting = id;
+		}
+	}
+	const complete = debtFraction === 1 && bp === remaining;
+	const payments = bill.map(({ id, perBp, debt, total, available }) => {
+		const due = complete ? total - (project.consumed[id] ?? 0) : debt * debtFraction + perBp * bp;
+		return [id, Math.max(0, Math.min(due, available))] as const;
+	});
+	return { bp, payments, complete, limiting };
+}
+
+export function spendMinerals(
+	project: MineralProject,
+	stock: Record<string, number>,
+	allocatedBp: number,
+) {
+	const plan = planMineralSpend(project, stock, allocatedBp);
+	for (const [id, amount] of plan.payments) {
+		if (amount <= 0) continue;
+		project.consumed[id] = (project.consumed[id] ?? 0) + amount;
+		stock[id] = Math.max(0, stock[id] - amount);
+	}
+	project.progressBp = plan.complete ? project.totalBp : project.progressBp + plan.bp;
+	return plan;
 }
 
 export function canAffordConstruction(

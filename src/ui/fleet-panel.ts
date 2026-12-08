@@ -16,7 +16,7 @@ import {
 	resumeFleet,
 	setFleetFlagship,
 } from "../core/fleets";
-import { describeCommandCandidate } from "../core/personnel";
+import { describeCommandCandidate, describeCommandOrigin } from "../core/personnel";
 import { getFleetAura, getFleetCoordination, resolveFleetCaptain } from "../core/ship-utils";
 import { state } from "../core/state";
 import type { FleetOrderStep, FleetState } from "../types";
@@ -63,14 +63,21 @@ function renderCaptain(fleet: FleetState): HTMLElement {
 	const box = el("div", "", "colony-card");
 	const current = resolveFleetCaptain(fleet);
 	const candidates = getFleetCaptainCandidates(fleet);
-	const options = current ? [current, ...candidates] : candidates;
+	const available = getFleetCaptainCandidates(fleet, true);
+	const options = current ? [current, ...available] : available;
 	const select = picker("Fleet Captain", [
 		new Option("Vacant", ""),
-		...options.map((person) => new Option(describeCommandCandidate(person), person.id)),
+		...options.map(
+			(person) =>
+				new Option(
+					`${describeCommandCandidate(person)}${person === current ? "" : ` · Fleet gains ${Math.round(person.skills.leadership * 50)}% morale protection · ${describeCommandOrigin(person)}`}`,
+					person.id,
+				),
+		),
 	]);
 	select.value = current?.id ?? "";
 	select.onchange = withFleet(fleet.id, (live) => {
-		assignFleetCaptain(live, select.value || null);
+		assignFleetCaptain(live, select.value || null, true);
 		renderFleetPanel();
 	});
 	const auto = button(
@@ -211,7 +218,11 @@ function orderControls(fleetId: string): HTMLElement {
 		if (target.hidden) return;
 		const orderType = type.value === "survey" ? "survey" : "transfer";
 		const names = listRouteBodyNames(true).filter(
-			(name) => !fleetOrderProblem({ type: orderType, target: name }),
+			(name) =>
+				!fleetOrderProblem(
+					{ type: orderType, target: name },
+					state.fleets.get(fleetId)?.surveyDoctrine,
+				),
 		);
 		target.replaceChildren(
 			new Option("Select a target body", ""),
@@ -238,7 +249,7 @@ function orderControls(fleetId: string): HTMLElement {
 			"Add Order",
 			withFleet(fleetId, (fleet) => {
 				const order = readOrderDraft(type.value, target.value, days);
-				const problem = fleetOrderProblem(order);
+				const problem = fleetOrderProblem(order, fleet.surveyDoctrine);
 				if (!problem && addFleetOrder(fleet, order)) {
 					orderDrafts.delete(fleetId);
 					renderFleetPanel();
@@ -309,11 +320,32 @@ function renderOrders(fleet: FleetState): HTMLElement {
 		),
 		wait,
 	);
+	const mode = el("label", "Survey mode: ");
+	const doctrine = el("select");
+	doctrine.append(
+		new Option("Stay Together (fuel bonus)", "together"),
+		new Option("Fan Out (parallel targets)", "fan-out"),
+	);
+	doctrine.value = fleet.surveyDoctrine;
+	doctrine.disabled = fleet.activeOrderId !== null;
+	doctrine.onchange = withFleet(fleet.id, (live) => {
+		if (live.activeOrderId) return;
+		live.surveyDoctrine = doctrine.value === "fan-out" ? "fan-out" : "together";
+		renderFleetPanel();
+	});
+	mode.append(doctrine);
+	const doctrineHelp = el(
+		"div",
+		"Stay Together shares a fuel bonus on fleet legs. Fan Out surveys separate targets on solo fuel, then regroups at the order target.",
+		"colony-project-meta",
+	);
 	const preflight = el("div", "", "colony-project-meta");
 	preflight.id = "fleet-preflight";
 	box.append(
 		el("h3", "Fleet Orders"),
 		orderControls(fleet.id),
+		mode,
+		doctrineHelp,
 		line,
 		renderOrderQueue(fleet),
 		preflight,
@@ -328,7 +360,10 @@ function refreshFleetStatus(fleet: FleetState): void {
 	const lines = preflight.blockingShips.map(({ shipName, reason }) => `${shipName}: ${reason}`);
 	if (preflight.skippedShips.length)
 		lines.push(`Not participating (sensor): ${preflight.skippedShips.join(", ")}`);
-	if (preflight.etaDays !== null) lines.push(`Group ETA: ${preflight.etaDays.toFixed(1)} days`);
+	if (preflight.etaDays !== null) {
+		const label = preflight.regroupEtaUnknown ? "Partial ETA (regroup unconfirmed)" : "Group ETA";
+		lines.push(`${label}: ${preflight.etaDays.toFixed(1)} days`);
+	}
 	if (fleet.activeOrderId)
 		lines.push(
 			`Regrouping: ${fleet.participatingShips
@@ -369,7 +404,11 @@ function fleetDashboardKey(fleet: FleetState | undefined): string {
 				fleet.flagshipName,
 				fleet.paused,
 				fleet.captainId,
-				getFleetCaptainCandidates(fleet).map(describeCommandCandidate),
+				getFleetCaptainCandidates(fleet, true).map((officer) => [
+					officer.id,
+					describeCommandCandidate(officer),
+					describeCommandOrigin(officer),
+				]),
 				fleet.captainId && state.officers.get(fleet.captainId)?.caution,
 			])
 		: "";

@@ -1,7 +1,12 @@
 import type * as THREE from "three";
 import type { EngineDesign, ShipDesign, ShipStats } from "./data/ship-designs";
 
-export type { EngineDesign, ShipDesign, ShipDesignComponent } from "./data/ship-designs";
+export type {
+	EngineDesign,
+	OperationalProfile,
+	ShipDesign,
+	ShipDesignComponent,
+} from "./data/ship-designs";
 
 import type { GameClock } from "./core/game-clock";
 
@@ -123,6 +128,20 @@ export interface ShipEntryData {
 
 export type PlanetCategory = "rocky" | "subNeptune" | "iceGiant" | "gasGiant";
 export type ShipState = "orbiting" | "transferring";
+export type ShipStatus = "derelict" | "lost";
+export type BurnMode = "cruise" | "sprint";
+
+export interface LostShipRecord {
+	id: string;
+	shipName: string;
+	designId: string | null;
+	day: number;
+	location: string;
+	cause: string;
+	status: ShipStatus;
+	captainName: string | null;
+	passengerNames: string[];
+}
 
 // --- Command priority tree ---
 
@@ -164,6 +183,9 @@ export interface FleetState {
 	paused: boolean;
 	holdDaysRemaining: number | null;
 	surveyLevel: number | null;
+	surveyDoctrine: "together" | "fan-out";
+	/** Local survey targets for the current fan-out order. No target means regroup only. */
+	fanOutSurveys?: Record<string, { target: string; level: number; surveyed?: boolean }>;
 }
 
 export interface MissionStep {
@@ -172,6 +194,11 @@ export interface MissionStep {
 	target?: string;
 	itemId?: string;
 	quantity?: number;
+	deploy?: boolean;
+	targetBodyName?: string;
+	minLoadKg?: number;
+	maxWaitDays?: number;
+	holdReason?: string;
 }
 
 export type CommandCondition =
@@ -242,6 +269,7 @@ export interface ShipCrew {
 	morale: number;
 	lastShoreLeave: number;
 	leadershipDaysSaved?: number;
+	hibernationDaysSaved?: number;
 	deploymentLimit: number;
 }
 
@@ -263,7 +291,8 @@ export type ColonyInstallationId =
 	| "shipyard"
 	| "automated-mine"
 	| "mass-driver"
-	| "fuel-refinery";
+	| "fuel-refinery"
+	| "hydroponics";
 
 export interface ColonyInstallations {
 	constructionFactory: number;
@@ -278,6 +307,7 @@ export interface ColonyInstallations {
 	automatedMine: number;
 	massDriver: number;
 	fuelRefinery: number;
+	hydroponics: number;
 }
 
 export interface ColonyStockpile {
@@ -287,24 +317,27 @@ export interface ColonyStockpile {
 	flatPacked: Record<string, number>;
 }
 
-export interface ColonyProductionProject {
+export interface MineralProject {
+	totalBp: number;
+	progressBp: number;
+	resourceCost: Record<string, number>;
+	consumed: Record<string, number>;
+}
+
+export interface ColonyProductionProject extends MineralProject {
 	id: string;
 	itemId: string;
 	quantityRemaining: number;
 	totalQuantity: number;
 	allocationPct: number;
-	progressBp: number;
 	paused: boolean;
 }
 
-export interface ColonyShipbuildProject {
+export interface ColonyShipbuildProject extends MineralProject {
 	id: string;
 	designId: string;
 	shipName: string;
-	totalBp: number;
-	progressBp: number;
 	paused: boolean;
-	resourceCost: Record<string, number>;
 }
 
 export interface ColonyState {
@@ -319,8 +352,12 @@ export interface ColonyState {
 	productionProjects: ColonyProductionProject[];
 	shipbuildProjects: ColonyShipbuildProject[];
 	massDriverTarget: string | null;
+	massDriverResource: string | null;
+	flow?: Record<string, number>;
 	academyTrack: AcademyTrack;
 	academyProgress: number;
+	instructorId: string | null;
+	instructorFocus: keyof OfficerSkills | null;
 	governorId: string | null;
 	governorPolicy: GovernorPolicy;
 }
@@ -355,18 +392,18 @@ export interface ColonyQualities {
 	governorBonuses: AdministratorState["skills"];
 }
 
-export interface ColonyConstructionProject {
+export interface ColonyConstructionProject extends MineralProject {
 	id: string;
 	installationId: ColonyInstallationId;
 	owner: "player" | "governor";
 	quantityRemaining: number;
 	totalQuantity: number;
 	allocationPct: number;
-	progressBp: number;
 	paused: boolean;
 }
 
 export interface ColonyResearchProject {
+	aiAssisted?: boolean;
 	techId: string;
 	colonyBodyName: string;
 	leadScientistId: string | null;
@@ -389,6 +426,8 @@ export interface PersonnelState {
 	experience: number;
 	graduatedDay: number;
 	history: { day: number; text: string }[];
+	serviceRecord?: { day: number; event: string; shipName?: string }[];
+	deceased?: boolean;
 }
 
 export interface ScientistState extends PersonnelState {
@@ -414,7 +453,11 @@ export interface OfficerSkills {
 export interface OfficerState extends PersonnelState, Commander {
 	rank: "lieutenant" | "captain" | "commodore";
 	skills: OfficerSkills;
-	assignment: { kind: "ship"; shipName: string } | { kind: "fleet"; fleetId: string } | null;
+	assignment:
+		| { kind: "ship"; shipName: string }
+		| { kind: "fleet"; fleetId: string }
+		| { kind: "academy"; bodyName: string }
+		| null;
 }
 
 export interface AdministratorState extends PersonnelState {
@@ -442,6 +485,7 @@ export interface ShipMaintenance {
 	totalAge: number;
 	// Lifetime days of hull wear avoided through engineering.
 	hullWearSavedDays?: number;
+	sprintWearDays?: number;
 	lastRefitAge: number;
 	supplies: number;
 	maxSupplies: number;
@@ -488,6 +532,11 @@ export interface GameNotification {
 	message: string;
 	simTime: number;
 	bodyName?: string;
+	shipName?: string;
+	asteroidName?: string;
+	cause?: string;
+	severity?: "warning" | "critical";
+	repeatCount?: number;
 	read: boolean;
 }
 
@@ -567,10 +616,14 @@ export interface ShipEntry extends BaseEntry {
 	fuelCapacityKg: number;
 	// Ship state machine
 	shipState: ShipState;
+	status?: ShipStatus;
+	burnMode: BurnMode;
+	transferAccelG?: number;
 	hostPlanetName: string;
 	orbitA: number;
 	// Transfer fields (Hermite spline)
 	transferTarget: string | null;
+	transferOrigin?: string;
 	transferStartTime: number;
 	transferTimeDays: number;
 	// Original transfer timing (not reset by re-spline, used for UI display)
@@ -622,7 +675,7 @@ export interface ShipEntry extends BaseEntry {
 	missionOrders: MissionStep[];
 	missionOrderIndex: number;
 	missionTransferStepId?: string | null;
-	cargoTransfer?: { stepId: string; carryKg: number; movedUnits: number };
+	cargoTransfer?: { stepId: string; carryKg: number; movedUnits: number; elapsedDays: number };
 }
 
 export type BodyEntry = PlanetEntry | CometEntry | ShipEntry;
@@ -720,6 +773,9 @@ export interface SensorDesign {
 // --- Ship state for transfer check ---
 
 export interface ShipPhysicsState {
+	crewGCap?: number;
+	boilOffPctPerDay?: number;
+	navFuelBonus?: number;
 	/** Additional fuel per day for the installed power plants. */
 	opBurnKgPerDay?: number;
 	opBurnFactor?: number;
@@ -832,6 +888,7 @@ export interface AppState {
 	timeSpeed: number;
 	backgroundSim: boolean;
 	currentSystemKey: string;
+	systemLuminosity: number;
 	discoveredSystems: Map<string, DiscoveredSystem>;
 	masterRng: (() => number) | null;
 	randomClickCount: number;
@@ -865,6 +922,7 @@ export interface AppState {
 	officers: Map<string, OfficerState>;
 	administrators: Map<string, AdministratorState>;
 	fleets: Map<string, FleetState>;
+	lostShips: LostShipRecord[];
 	researchProjects: Map<string, ColonyResearchProject>;
 	gameLog: GameLogEntry[];
 	researchedTechs: Set<string>;
@@ -880,6 +938,7 @@ export interface AppState {
 
 export interface SystemData {
 	name: string;
+	luminosity: number;
 	bodies: BodyData[];
 	comets: CometData[];
 	asteroidBelts: AsteroidBeltData[];
@@ -942,7 +1001,11 @@ export interface SavedShipData {
 	keelDate?: number;
 	// Transfer state (optional — only present if ship was transferring)
 	shipState?: ShipState;
+	status?: ShipStatus;
+	burnMode?: BurnMode;
+	transferAccelG?: number;
 	transferTarget?: string;
+	transferOrigin?: string;
 	transferStartTime?: number;
 	transferTimeDays?: number;
 	transferFuelTotal?: number;
@@ -971,7 +1034,7 @@ export interface SavedStateData {
 	simTime: number;
 	currentSystemKey: string;
 	randomClickCount: number;
-	discoveredSystems: Array<{ key: string; name: string; seed: number }>;
+	discoveredSystems: Array<{ key: string; name: string; seed: number; luminosity?: number }>;
 	ships: SavedShipData[];
 	personnelRngDraws?: number;
 	colonies?: ColonyState[];
@@ -979,6 +1042,7 @@ export interface SavedStateData {
 	officers?: OfficerState[];
 	administrators?: AdministratorState[];
 	fleets?: FleetState[];
+	lostShips?: LostShipRecord[];
 	researchProjects?: ColonyResearchProject[];
 	gameLog?: GameLogEntry[];
 	researchedTechs?: string[];

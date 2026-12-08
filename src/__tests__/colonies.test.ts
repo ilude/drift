@@ -6,23 +6,23 @@ import {
 	addShipbuildProject,
 	assembleFlatPack,
 	canAffordConstruction,
-	canAffordProduction,
 	cancelResearchProject,
 	cancelShipbuildProject,
 	computeColonyQualities,
 	computeColonyWorkforce,
 	computeProjectRpPerDay,
 	computeResearchProgress,
-	computeShipResourceCost,
 	computeSupplyDrain,
 	computeSupplyPenalty,
 	consumeColonyFuel,
 	consumeColonySupplies,
 	drainCompletedShipbuilds,
+	foundOutpost,
 	getColony,
 	getColonyBuildPointsPerDay,
 	getColonyResourceStock,
 	getConstructionProjectEtaDays,
+	getIndustryBottleneck,
 	getNearestColonyForShip,
 	getProductionProjectEtaDays,
 	getShipbuildBpPerDay,
@@ -30,13 +30,25 @@ import {
 	queueResearchProjectForScientist,
 	resetColonyWarningState,
 	seedStartingColonies,
+	setMassDriverRoute,
 	setResearchPaused,
+	tickColonies,
 	tickColony,
 } from "../core/colonies";
+import { computeColonySupplies, spendMinerals } from "../core/colony-economy";
 import { rebuildEntityMaps } from "../core/entities";
 import { defaultGovernorPolicy } from "../core/governor";
 import { getScientistsAtColony, setScientistLabs } from "../core/personnel";
 import { state } from "../core/state";
+import {
+	EARTH_QUANTITIES,
+	generateDeposits,
+	generateEarthDeposits,
+	RESOURCES,
+} from "../data/resources";
+import { getSolSystem } from "../data/sol-data";
+import { generateSystem } from "../data/system-generator";
+import { computeShipResourceCost } from "../math/ship-design-calc";
 import type { ColonyState, PlanetEntry, ShipEntry } from "../types";
 import { projectSnapshotFromActive } from "../ui/research-viewer";
 
@@ -113,15 +125,19 @@ function makeColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			automatedMine: 0,
 			massDriver: 0,
 			fuelRefinery: 0,
+			hydroponics: 0,
 		},
 		stockpile: { fuelKg: 1000, supplies: 100, resources: {}, flatPacked: {} },
 		massDriverTarget: null,
+		massDriverResource: null,
 		researchPoints: 0,
 		constructionProjects: [],
 		productionProjects: [],
 		shipbuildProjects: [],
 		academyTrack: "science",
 		academyProgress: 0,
+		instructorId: null,
+		instructorFocus: null,
 		governorId: null,
 		governorPolicy: defaultGovernorPolicy(),
 		...overrides,
@@ -169,6 +185,7 @@ describe("colonies", () => {
 					automatedMine: 0,
 					massDriver: 0,
 					fuelRefinery: 0,
+					hydroponics: 0,
 				},
 			}),
 		);
@@ -195,12 +212,13 @@ describe("colonies", () => {
 					automatedMine: 0,
 					massDriver: 0,
 					fuelRefinery: 0,
+					hydroponics: 0,
 				},
 			}),
 		);
 
 		expect(understaffed.repair).toBeLessThan(full.repair);
-		expect(understaffed.refuel).toBeLessThan(full.refuel);
+		expect(understaffed.refuel).toBeGreaterThan(full.refuel); // Depots operate without workers.
 	});
 
 	it("stockpile helpers add and consume resources", () => {
@@ -291,6 +309,7 @@ describe("colonies", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: {
 				fuelKg: 1000,
@@ -324,6 +343,7 @@ describe("colonies", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: { fuelKg: 0, supplies: 0, resources: { iron: 500, copper: 100 }, flatPacked: {} },
 		});
@@ -353,6 +373,7 @@ describe("colonies", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: { fuelKg: 0, supplies: 0, resources: { iron: 10 }, flatPacked: {} },
 		});
@@ -405,6 +426,7 @@ describe("colonies", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 		});
 		state.colonies.set("Earth", colony);
@@ -554,22 +576,6 @@ describe("factory production", () => {
 		expect(colony.stockpile.resources.iron ?? 0).toBeLessThan(ironBefore);
 	});
 
-	it("canAffordProduction returns false when resources insufficient", () => {
-		const [colony] = getColony("Earth");
-		if (!colony) throw new Error("no colony");
-		colony.stockpile.resources = {}; // empty
-		expect(canAffordProduction(colony, "flat-mine")).toBe(false);
-	});
-
-	it("canAffordProduction returns true with sufficient resources", () => {
-		const [colony] = getColony("Earth");
-		if (!colony) throw new Error("no colony");
-		addColonyStock("Earth", "iron", 10_000);
-		addColonyStock("Earth", "copper", 5_000);
-		addColonyStock("Earth", "aluminum", 5_000);
-		expect(canAffordProduction(colony, "flat-mine")).toBe(true);
-	});
-
 	it("paused production projects are skipped", () => {
 		const [colony] = getColony("Earth");
 		if (!colony) throw new Error("no colony");
@@ -583,35 +589,35 @@ describe("factory production", () => {
 	});
 });
 
-describe("shipbuilding", () => {
-	function makeShipDesign(dryMassKg: number) {
-		return {
-			id: "design-test",
-			familyId: "design-test",
-			parentId: null,
-			revision: 1,
-			crewRequired: 10,
-			name: "Test Ship",
-			engineDesignId: "eng-1",
-			engineCount: 1,
-			components: [
-				{ componentId: "bridge-standard", count: 1 },
-				{ componentId: "crew-small", count: 1 },
-				{ componentId: "fuel-small", count: 1 },
-				{ componentId: "reactor-fission", count: 1 },
-			],
-			dryMassKg,
-			fuelCapacityKg: 10_000,
-			cargoCapacityKg: 0,
-			crewCapacity: 10,
-			maxSupplies: 100,
-			sensorMultiplier: 1,
-			accelG: 0.1,
-			ispS: 10_000,
-			armorHp: 0,
-		};
-	}
+function makeShipDesign(dryMassKg: number) {
+	return {
+		id: "design-test",
+		familyId: "design-test",
+		parentId: null,
+		revision: 1,
+		crewRequired: 10,
+		name: "Test Ship",
+		engineDesignId: "eng-1",
+		engineCount: 1,
+		components: [
+			{ componentId: "bridge-standard", count: 1 },
+			{ componentId: "crew-small", count: 1 },
+			{ componentId: "fuel-small", count: 1 },
+			{ componentId: "reactor-fission", count: 1 },
+		],
+		dryMassKg,
+		fuelCapacityKg: 10_000,
+		cargoCapacityKg: 0,
+		crewCapacity: 10,
+		maxSupplies: 100,
+		sensorMultiplier: 1,
+		accelG: 0.1,
+		ispS: 10_000,
+		armorHp: 0,
+	};
+}
 
+describe("shipbuilding", () => {
 	beforeEach(() => {
 		state.colonies.clear();
 		state.shipDesigns.clear();
@@ -662,6 +668,7 @@ describe("shipbuilding", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 		});
 		expect(getShipbuildBpPerDay(colony)).toBeGreaterThan(0);
@@ -686,6 +693,7 @@ describe("shipbuilding", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: {
 				fuelKg: 0,
@@ -723,6 +731,7 @@ describe("shipbuilding", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: {
 				fuelKg: 0,
@@ -737,7 +746,7 @@ describe("shipbuilding", () => {
 		drainCompletedShipbuilds();
 		// Resources should be depleted
 		for (const [res, amount] of Object.entries(cost)) {
-			expect(colony.stockpile.resources[res] ?? 0).toBeLessThanOrEqual(0);
+			expect(colony.stockpile.resources[res] ?? 0).toBeCloseTo(0, 9);
 			expect(amount).toBeGreaterThan(0);
 		}
 	});
@@ -759,6 +768,7 @@ describe("shipbuilding", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: {
 				fuelKg: 0,
@@ -772,9 +782,9 @@ describe("shipbuilding", () => {
 		for (let i = 0; i < 200; i++) tickColony(colony, 1);
 		const completed = drainCompletedShipbuilds();
 		expect(completed.length).toBe(0);
-		// Project still present, stalled at totalBp
+		// The yard cannot earn unpaid build points.
 		expect(colony.shipbuildProjects.length).toBe(1);
-		expect(colony.shipbuildProjects[0].progressBp).toBe(colony.shipbuildProjects[0].totalBp);
+		expect(colony.shipbuildProjects[0].progressBp).toBe(0);
 	});
 
 	it("paused shipbuild projects are skipped", () => {
@@ -795,6 +805,7 @@ describe("shipbuilding", () => {
 				automatedMine: 0,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: {
 				fuelKg: 0,
@@ -857,6 +868,7 @@ describe("automated mining + mass driver", () => {
 				automatedMine: 2,
 				massDriver: 0,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 		});
 		state.colonies.set("Asteroid-1", colony);
@@ -886,9 +898,11 @@ describe("automated mining + mass driver", () => {
 				automatedMine: 0,
 				massDriver: 1,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: { fuelKg: 0, supplies: 0, resources: { iron: 1000 }, flatPacked: {} },
 			massDriverTarget: "Earth",
+			massDriverResource: "iron",
 		});
 		const earth = makeColony("Earth", {
 			installations: {
@@ -904,6 +918,7 @@ describe("automated mining + mass driver", () => {
 				automatedMine: 0,
 				massDriver: 1,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 		});
 		state.colonies.set("Outpost", outpost);
@@ -935,9 +950,11 @@ describe("automated mining + mass driver", () => {
 				automatedMine: 0,
 				massDriver: 1,
 				fuelRefinery: 0,
+				hydroponics: 0,
 			},
 			stockpile: { fuelKg: 0, supplies: 0, resources: { iron: 1000 }, flatPacked: {} },
 			massDriverTarget: "Earth",
+			massDriverResource: "iron",
 		});
 		const earth = makeColony("Earth"); // no mass driver
 		state.colonies.set("Outpost", outpost);
@@ -1021,7 +1038,7 @@ describe("supply consumption integration", () => {
 
 	it("supplies decrease after tickColony", () => {
 		const colony = makeColony("Earth", {
-			population: 1_000_000,
+			population: 5_000_000_000,
 			stockpile: { fuelKg: 0, supplies: 10_000, resources: {}, flatPacked: {} },
 		});
 		state.colonies.set("Earth", colony);
@@ -1031,7 +1048,7 @@ describe("supply consumption integration", () => {
 
 	it("supplies floor at zero and do not go negative", () => {
 		const colony = makeColony("Earth", {
-			population: 1_000_000,
+			population: 5_000_000_000,
 			stockpile: { fuelKg: 0, supplies: 0, resources: {}, flatPacked: {} },
 		});
 		state.colonies.set("Earth", colony);
@@ -1041,11 +1058,11 @@ describe("supply consumption integration", () => {
 
 	it("colony with zero supplies has reduced quality vs well-supplied colony", () => {
 		const depleted = makeColony("Earth", {
-			population: 1_000_000,
+			population: 5_000_000_000,
 			stockpile: { fuelKg: 0, supplies: 0, resources: {}, flatPacked: {} },
 		});
 		const stocked = makeColony("Earth", {
-			population: 1_000_000,
+			population: 5_000_000_000,
 			stockpile: { fuelKg: 0, supplies: 1_000_000, resources: {}, flatPacked: {} },
 		});
 		const depletedQ = computeColonyQualities(depleted);
@@ -1056,9 +1073,9 @@ describe("supply consumption integration", () => {
 	});
 
 	it("warns when supplies drop below 90 days remaining", () => {
-		// 1M pop, drain = 1000/day; 80 days of supplies = 80_000
+		// 1M logistics-dependent residents, drain = 1000/day; 80 days of supplies = 80_000
 		const colony = makeColony("Earth", {
-			population: 1_000_000,
+			population: 5_000_000_000,
 			stockpile: { fuelKg: 0, supplies: 80_000, resources: {}, flatPacked: {} },
 		});
 		state.colonies.set("Earth", colony);
@@ -1069,15 +1086,202 @@ describe("supply consumption integration", () => {
 	});
 
 	it("does not warn when supplies are above 90 days", () => {
-		// 1M pop, drain = 1000/day; 100 days = 100_000 supplies
+		// 1M logistics-dependent residents, drain = 1000/day; 100 days = 100_000 supplies
 		const colony = makeColony("Earth", {
-			population: 1_000_000,
+			population: 5_000_000_000,
 			stockpile: { fuelKg: 0, supplies: 100_000, resources: {}, flatPacked: {} },
 		});
 		state.colonies.set("Earth", colony);
 		tickColony(colony, 1);
 		const warning = state.notifications.find((n) => n.type === "colony-low-supplies");
 		expect(warning).toBeUndefined();
+	});
+});
+
+describe("Wave A1 macro economy", () => {
+	beforeEach(() => {
+		state.bodyMeshes = [mockPlanet("Earth")];
+		rebuildEntityMaps();
+		state.supplyMultiplier = 1;
+		state.researchedTechs.clear();
+		seedStartingColonies();
+	});
+
+	it("fixes Earth IDs and reserves four starter seams for the correct survey depths", () => {
+		expect(getSolSystem().luminosity).toBe(1);
+		expect(generateSystem(42).luminosity).toBeGreaterThan(0);
+		expect(Object.keys(EARTH_QUANTITIES).every((id) => RESOURCES.some((r) => r.id === id))).toBe(
+			true,
+		);
+		const earth = generateEarthDeposits();
+		expect(earth.find((d) => d.resourceId === "silicon")?.quantity).toBe(60_000);
+		for (const [name, type, id, minSurveyLevel] of [
+			["Luna", "Moon", "palladium", 1],
+			["Mars", "Planet", "caritene", 2],
+			["Ceres", "Dwarf Planet", "heliate", 2],
+			["Europa", "Moon", "nemorin", 3],
+		] as const) {
+			expect(earth.find((d) => d.resourceId === id)?.quantity).toBe(0);
+			expect(generateDeposits(42, name, type, 1_000, { isSol: true })).toContainEqual(
+				expect.objectContaining({ resourceId: id, minSurveyLevel, quantity: expect.any(Number) }),
+			);
+		}
+	});
+
+	it("holds both staffed and automated mines until each seam is surveyed", () => {
+		const [colony] = getColony("Earth");
+		const body = state.bodyMeshes[0] as PlanetEntry;
+		if (!colony || !body.survey) throw new Error("Earth fixture missing");
+		colony.installations.automatedMine = 2;
+		body.survey.deposits = [
+			{ resourceId: "iron", quantity: 100, mined: 0, accessibility: 1, minSurveyLevel: 1 },
+			{ resourceId: "heliate", quantity: 100, mined: 0, accessibility: 0.4, minSurveyLevel: 2 },
+		];
+		tickColonies(1);
+		expect(body.survey.deposits.map((d) => d.mined)).toEqual([0, 0]);
+		body.survey.surveyLevel = 1;
+		tickColonies(1);
+		expect(body.survey.deposits[0].mined).toBeGreaterThan(20);
+		expect(body.survey.deposits[1].mined).toBe(0);
+		body.survey.surveyLevel = 2;
+		tickColonies(1);
+		expect(body.survey.deposits[1].mined).toBeGreaterThan(8);
+		expect(colony.flow?.heliate).toEqual(body.survey.deposits[1].mined);
+	});
+
+	it("throttles BP to low inflow and conserves both minerals across fractional ticks", () => {
+		const project = {
+			totalBp: 10,
+			progressBp: 0,
+			consumed: {},
+			resourceCost: { iron: 30, palladium: 12 },
+		};
+		const stock = { iron: 30, palladium: 0 };
+		for (let day = 0; day < 30; day++) {
+			stock.palladium += 0.4;
+			const spend = spendMinerals(project, stock, 1);
+			expect(spend.bp).toBeCloseTo(1 / 3);
+			expect(stock.palladium).toBeGreaterThanOrEqual(0);
+			expect(stock.iron).toBeGreaterThanOrEqual(0);
+		}
+		expect(project.progressBp).toBe(10);
+		expect(stock.iron).toBeCloseTo(0, 9);
+		expect(stock.palladium).toBeCloseTo(0, 9);
+		expect(project.consumed).toEqual({
+			iron: expect.closeTo(30, 9),
+			palladium: expect.closeTo(12, 9),
+		});
+	});
+
+	it("spends stock in yard, player factory, governor order and returns blocked BP", () => {
+		const [colony] = getColony("Earth");
+		if (!colony) throw new Error("Earth fixture missing");
+		const { installations, stockpile } = colony;
+		installations.mine = 0;
+		const queued = addConstructionProject("Earth", "mine", 1, 100);
+		const player = addProductionProject(colony, "flat-mine", 1, 100);
+		if (!queued || !player) throw new Error("Factory jobs missing");
+		queued.owner = "governor";
+		const design = makeShipDesign(2500);
+		const yard = {
+			id: "yard-1",
+			designId: design.id,
+			shipName: "Hauler",
+			totalBp: 50,
+			progressBp: 0,
+			paused: false,
+			resourceCost: { iron: 100 },
+			consumed: {},
+		};
+		state.shipDesigns.set(design.id, design);
+		colony.shipbuildProjects.push(yard);
+		stockpile.resources.iron = 1.4;
+		tickColonies(1);
+		expect(yard.progressBp).toBeCloseTo(0.7);
+		expect(player.progressBp).toBe(0);
+		expect(queued.progressBp).toBe(0);
+		expect(getIndustryBottleneck(colony, player)).toContain("Waiting for Iron");
+		pauseShipbuildProject(colony, yard.id);
+		stockpile.resources.iron = 3;
+		tickColonies(1);
+		expect(player.progressBp).toBeCloseTo(1);
+		expect(queued.progressBp).toBe(0);
+		stockpile.resources.iron = 3;
+		stockpile.resources.aluminum = 0;
+		tickColonies(1);
+		expect(player.progressBp).toBeCloseTo(1);
+		expect(queued.progressBp).toBeCloseTo(1.2);
+		expect(stockpile.resources.iron).toBeCloseTo(0);
+	});
+
+	it("ships one selected ore over distance without order-dependent double hops", () => {
+		function run(names: string[]) {
+			const bodies = ["Alpha", "Beta", "Gamma"].map((name, index) => {
+				const body = mockPlanet(name);
+				body.data.distance = 1 + index * 2;
+				return body;
+			});
+			state.bodyMeshes = bodies;
+			rebuildEntityMaps();
+			state.colonies.clear();
+			for (const name of names) {
+				const colony = makeColony(name, { population: 0 });
+				colony.installations.massDriver = 1;
+				state.colonies.set(name, colony);
+			}
+			const [from] = getColony("Alpha");
+			const [relay] = getColony("Beta");
+			const [dest] = getColony("Gamma");
+			if (!from || !relay || !dest) throw new Error("Driver fixtures missing");
+			from.stockpile.resources = { iron: 1_000, copper: 50 };
+			relay.stockpile.resources = { iron: 10 };
+			expect(setMassDriverRoute(from, "Alpha", "iron")).toBe(false);
+			expect(setMassDriverRoute(from, "Beta", "iron")).toBe(true);
+			expect(setMassDriverRoute(relay, "Gamma", "iron")).toBe(true);
+			tickColonies(1);
+			return [from, relay, dest].map((c) => ({ stock: c.stockpile.resources, flow: c.flow }));
+		}
+		const forward = run(["Alpha", "Beta", "Gamma"]);
+		expect(forward).toEqual([
+			{ stock: { iron: 750, copper: 50 }, flow: { iron: -250 } },
+			{ stock: { iron: 250 }, flow: { iron: 240 } },
+			{ stock: { iron: 10 }, flow: { iron: 10 } },
+		]);
+		expect(run(["Gamma", "Beta", "Alpha"])).toEqual(forward);
+	});
+
+	it("starts Earth with 100 days of strategic supplies and recovers on two Hydroponics builds", () => {
+		const [earth] = getColony("Earth");
+		if (!earth) throw new Error("Earth fixture missing");
+		expect(computeColonySupplies(earth, 1)).toEqual({
+			consumption: 1025,
+			production: 0,
+			net: -1025,
+			deficit: 1025,
+			runway: 100,
+		});
+		expect(addConstructionProject("Earth", "hydroponics", 2, 100)).toBeNull();
+		expect(addProductionProject(earth, "flat-hydroponics", 1, 100)).toBeNull();
+		state.researchedTechs.add("basic-hydroponics");
+		expect(addConstructionProject("Earth", "hydroponics", 2, 100)).not.toBeNull();
+		for (let day = 0; day < 20; day++) tickColonies(1);
+		expect(earth.installations.hydroponics).toBe(2);
+		earth.stockpile.supplies = 0;
+		tickColonies(1);
+		expect(earth.stockpile.supplies).toBe(175);
+		expect(computeColonySupplies(earth, 1)).toMatchObject({
+			production: 1200,
+			net: 175,
+			runway: Infinity,
+		});
+		const body = mockPlanet("Mars", { survey: { surveyLevel: 1, deposits: [] } });
+		const outpost = foundOutpost(body);
+		if (!outpost) throw new Error("Could not found outpost");
+		expect(computeColonySupplies(outpost, 1)).toMatchObject({
+			consumption: 0,
+			production: 0,
+			runway: Infinity,
+		});
 	});
 });
 

@@ -20,7 +20,7 @@ interface ResourceDef {
 	readonly minable: boolean;
 }
 
-export const RESOURCES: readonly ResourceDef[] = [
+export const RESOURCES = [
 	// Metals (5)
 	{
 		id: "iron",
@@ -218,7 +218,7 @@ export const RESOURCES: readonly ResourceDef[] = [
 		description: "Unstable transitory from collapse events; torpedoes, singularity weapons",
 		minable: true,
 	},
-] as const;
+] as const satisfies readonly ResourceDef[];
 
 const _byId = new Map<string, ResourceDef>(RESOURCES.map((r) => [r.id, r]));
 
@@ -234,53 +234,62 @@ export function getMinableResources(): readonly ResourceDef[] {
 	return RESOURCES.filter((r) => r.minable);
 }
 
-// --- Earth homeworld deposits (all resources available) ---
-
-const EARTH_QUANTITIES: Record<string, { qty: number; access: number }> = {
-	// Metals — abundant
-	iron: { qty: 50000, access: 0.9 },
-	copper: { qty: 25000, access: 0.85 },
-	titanium: { qty: 15000, access: 0.7 },
-	aluminum: { qty: 35000, access: 0.9 },
-	tungsten: { qty: 8000, access: 0.6 },
-	// Volatiles — abundant
-	water: { qty: 80000, access: 0.95 },
-	nitrogen: { qty: 40000, access: 0.9 },
-	methane: { qty: 30000, access: 0.8 },
-	carbon: { qty: 20000, access: 0.85 },
-	// Industrial — moderate
-	silicates: { qty: 60000, access: 0.9 },
-	"rare-earths": { qty: 3000, access: 0.5 },
-	lithium: { qty: 5000, access: 0.6 },
-	germanium: { qty: 1000, access: 0.4 },
-	platinum: { qty: 800, access: 0.35 },
-	// Radioactive — scarce
-	uranium: { qty: 2000, access: 0.5 },
-	thorium: { qty: 3000, access: 0.55 },
-	plutonium: { qty: 200, access: 0.2 },
-	tritium: { qty: 100, access: 0.15 },
-	radium: { qty: 500, access: 0.3 },
-	// Umbral — rare (deep earth / exotic)
+// Explicit homeworld deposits. The four frontier gates are absent from Earth's geology.
+export const EARTH_QUANTITIES = {
+	iron: { qty: 50_000, access: 0.9 },
+	copper: { qty: 25_000, access: 0.85 },
+	titanium: { qty: 15_000, access: 0.7 },
+	aluminum: { qty: 35_000, access: 0.9 },
+	water: { qty: 80_000, access: 0.95 },
+	nitrogen: { qty: 40_000, access: 0.9 },
+	methane: { qty: 30_000, access: 0.8 },
+	carbon: { qty: 20_000, access: 0.85 },
+	silicon: { qty: 60_000, access: 0.9 },
+	"rare-earth": { qty: 3_000, access: 0.5 },
+	phosphorus: { qty: 5_000, access: 0.6 },
+	uranium: { qty: 2_000, access: 0.5 },
+	thorium: { qty: 3_000, access: 0.55 },
 	ortheum: { qty: 50, access: 0.1 },
 	cadrine: { qty: 30, access: 0.1 },
 	vantine: { qty: 20, access: 0.05 },
-	nemorin: { qty: 40, access: 0.1 },
-	synthex: { qty: 10, access: 0.05 },
-	prothite: { qty: 15, access: 0.05 },
-	eclarium: { qty: 5, access: 0.03 },
-};
+	tessarene: { qty: 10, access: 0.05 },
+	istrium: { qty: 5, access: 0.03 },
+	palladium: { qty: 0, access: 0.7 },
+	caritene: { qty: 0, access: 0.3 },
+	heliate: { qty: 0, access: 0.35 },
+	nemorin: { qty: 0, access: 0.15 },
+} satisfies Partial<Record<(typeof RESOURCES)[number]["id"], { qty: number; access: number }>>;
 
 export function generateEarthDeposits(): ResourceDeposit[] {
-	return RESOURCES.map((r) => {
-		const eq = EARTH_QUANTITIES[r.id] ?? { qty: 100, access: 0.1 };
-		return {
-			resourceId: r.id,
-			quantity: eq.qty,
-			accessibility: eq.access,
-			mined: 0,
-			minSurveyLevel: surveyLevelFromAccess(eq.access),
-		};
-	});
+	return Object.entries(EARTH_QUANTITIES).map(([resourceId, { qty, access }]) => ({
+		resourceId,
+		quantity: qty,
+		accessibility: access,
+		mined: 0,
+		minSurveyLevel: surveyLevelFromAccess(access),
+	}));
+}
+
+const SOL_STARTER_SEAMS: Record<string, { id: string; quantity: number; access: number }> = {
+	Luna: { id: "palladium", quantity: 1_500, access: 0.7 },
+	Mars: { id: "caritene", quantity: 1_200, access: 0.35 },
+	Ceres: { id: "heliate", quantity: 1_000, access: 0.35 },
+	Europa: { id: "nemorin", quantity: 750, access: 0.15 },
+};
+
+export function getSolStarterSeams(bodyName: string): ResourceDeposit[] {
+	const seam = SOL_STARTER_SEAMS[bodyName];
+	return seam
+		? [
+				{
+					resourceId: seam.id,
+					quantity: seam.quantity,
+					accessibility: seam.access,
+					minSurveyLevel: surveyLevelFromAccess(seam.access),
+					mined: 0,
+				},
+			]
+		: [];
 }
 
 // --- Deposit generation ---
@@ -313,13 +322,15 @@ function surveyLevelFromAccess(accessibility: number): number {
 const FROST_LINE_AU = 2.7;
 
 interface PoolContext {
+	luminosity?: number;
+	isSol?: boolean;
 	distanceAU: number; // distance from star
 	parentDistanceAU?: number; // parent planet's distance (for moons)
 	beltMinAU?: number; // belt inner edge (for asteroids)
 	beltMaxAU?: number; // belt outer edge (for asteroids)
 }
 
-function planetPool(radius: number, dist: number): WeightedResource[] {
+function planetPool(radius: number, dist: number, frostLine: number): WeightedResource[] {
 	if (radius > 30000) {
 		// Gas giant (Jupiter/Saturn): H/He atmosphere, metallic hydrogen core
 		return [
@@ -349,7 +360,7 @@ function planetPool(radius: number, dist: number): WeightedResource[] {
 			{ id: "vantine", weight: 2 },
 		];
 	}
-	if (dist > FROST_LINE_AU) {
+	if (dist > frostLine) {
 		// Cold rocky (Mars-like beyond frost line): trapped water ice
 		return [
 			{ id: "iron", weight: 18 },
@@ -387,8 +398,8 @@ function planetPool(radius: number, dist: number): WeightedResource[] {
 	];
 }
 
-function moonPool(parentDist: number): WeightedResource[] {
-	if (parentDist > 5) {
+function moonPool(parentDist: number, frostLine: number): WeightedResource[] {
+	if (parentDist > frostLine * (5 / FROST_LINE_AU)) {
 		// Icy moon of outer giant (Europa/Enceladus/Titan)
 		return [
 			{ id: "water", weight: 30 },
@@ -404,7 +415,7 @@ function moonPool(parentDist: number): WeightedResource[] {
 			{ id: "vantine", weight: 3 },
 		];
 	}
-	if (parentDist > FROST_LINE_AU) {
+	if (parentDist > frostLine) {
 		// Mid-system moon: mix of rock and ice
 		return [
 			{ id: "iron", weight: 15 },
@@ -436,14 +447,12 @@ function moonPool(parentDist: number): WeightedResource[] {
 	];
 }
 
-function asteroidPool(dist: number, ctx: PoolContext): WeightedResource[] {
+function asteroidPool(dist: number, ctx: PoolContext, frostLine: number): WeightedResource[] {
 	const beltMid =
-		ctx.beltMinAU != null && ctx.beltMaxAU != null
-			? (ctx.beltMinAU + ctx.beltMaxAU) / 2
-			: FROST_LINE_AU;
+		ctx.beltMinAU != null && ctx.beltMaxAU != null ? (ctx.beltMinAU + ctx.beltMaxAU) / 2 : frostLine;
 	const relPos = beltMid > 0 ? dist / beltMid : 0.5;
 
-	if (relPos > 1.1 || dist > FROST_LINE_AU * 1.5) {
+	if (relPos > 1.1 || dist > frostLine * 1.5) {
 		// C-type (carbonaceous) — outer belt: water, carbon, organics
 		return [
 			{ id: "carbon", weight: 20 },
@@ -457,7 +466,7 @@ function asteroidPool(dist: number, ctx: PoolContext): WeightedResource[] {
 			{ id: "ortheum", weight: 3 },
 		];
 	}
-	if (relPos < 0.9 || dist < FROST_LINE_AU * 0.7) {
+	if (relPos < 0.9 || dist < frostLine * 0.7) {
 		// S-type (silicate) — inner belt: silicates, iron-magnesium
 		return [
 			{ id: "iron", weight: 20 },
@@ -559,13 +568,14 @@ const FALLBACK_POOL: WeightedResource[] = [
 ];
 
 function buildPool(bodyType: string, radius: number, ctx: PoolContext): WeightedResource[] {
+	const frostLine = FROST_LINE_AU * Math.sqrt(ctx.luminosity ?? 1);
 	switch (bodyType) {
 		case "Planet":
-			return planetPool(radius, ctx.distanceAU);
+			return planetPool(radius, ctx.distanceAU, frostLine);
 		case "Moon":
-			return moonPool(ctx.parentDistanceAU ?? ctx.distanceAU);
+			return moonPool(ctx.parentDistanceAU ?? ctx.distanceAU, frostLine);
 		case "Asteroid":
-			return asteroidPool(ctx.distanceAU, ctx);
+			return asteroidPool(ctx.distanceAU, ctx, frostLine);
 		case "Dwarf Planet":
 			return dwarfPlanetPool(ctx.distanceAU);
 		case "Comet":
@@ -590,8 +600,10 @@ export function generateDeposits(
 	// is uniformly distributed regardless of the combined seed magnitude.
 	rng();
 
-	// 30-40% chance of no deposits
-	if (rng() < 0.35) return [];
+	const deposits = ctx?.isSol ? getSolStarterSeams(bodyName) : [];
+	const starterResource = deposits[0]?.resourceId;
+	// 35% chance of no procedural deposits. Guaranteed seams still exist.
+	if (rng() < 0.35) return deposits;
 
 	const pool = buildPool(bodyType, radius, { distanceAU: 1, ...ctx });
 	const isComet = bodyType === "Comet";
@@ -600,8 +612,6 @@ export function generateDeposits(
 	const baseQuantity = isComet ? 500 : Math.max(1000, radius * 0.5);
 
 	const count = 2 + Math.floor(rng() * 7); // 2-8
-	const deposits: ResourceDeposit[] = [];
-
 	for (let i = 0; i < count; i++) {
 		const resourceId = pickWeighted(rng, pool);
 
@@ -610,6 +620,7 @@ export function generateDeposits(
 			? 0.6 + rng() * 0.4 // comets: 0.6–1.0
 			: 0.1 + rng() * 0.9; // others: 0.1–1.0
 
+		if (resourceId === starterResource) continue;
 		deposits.push({
 			resourceId,
 			quantity,

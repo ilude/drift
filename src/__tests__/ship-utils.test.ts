@@ -16,6 +16,7 @@ function mockShip(overrides: Partial<ShipEntry> = {}): ShipEntry {
 		engineId: "conventional",
 		fuelKg: 10_000,
 		dryMassKg: 5_000,
+		crew: { count: 12, morale: 100, lastShoreLeave: 0, deploymentLimit: 180 },
 		...overrides,
 	} as unknown as ShipEntry;
 }
@@ -82,7 +83,6 @@ function hull(missionParts: readonly ShipDesignComponent[]) {
 	if (!result.ok) throw new Error(result.issues.map((issue) => issue.message).join("; "));
 	return mockShip({
 		designId: result.value.id,
-		crew: { morale: 100 } as ShipEntry["crew"],
 		maintenance: { hullIntegrity: 100 } as ShipEntry["maintenance"],
 	});
 }
@@ -104,9 +104,9 @@ describe("mounted survey suites", () => {
 		]);
 		expect(resolveShipSurveyProfile(basic)).toEqual({ level: 1, speedMult: 1 });
 		expect(resolveShipSurveyProfile(improved)).toEqual({ level: 2, speedMult: 1.35 });
-		expect(resolveShipSurveyProfile(deep)).toEqual({ level: 3, speedMult: 1.75 });
+		expect(resolveShipSurveyProfile(deep)).toEqual({ level: 3, speedMult: 0.8 });
 		expect(getSurveyDuration(EARTH_MASS_KG, basic, 1)).toBe(40);
 		expect(getSurveyDuration(EARTH_MASS_KG, improved, 1)).toBe(Math.ceil(40 / 1.35));
-		expect(getSurveyDuration(EARTH_MASS_KG, deep, 1)).toBe(Math.ceil(40 / 1.75));
+		expect(getSurveyDuration(EARTH_MASS_KG, deep, 1)).toBe(Math.ceil(40 / 0.8));
 	});
 });

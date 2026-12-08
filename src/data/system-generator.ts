@@ -896,6 +896,7 @@ export function generateSystem(seed: number): SystemData {
 			radius: p.radius,
 			mass,
 			color: p.color,
+			_category: p._category,
 			moons,
 		});
 	});
@@ -943,6 +944,7 @@ export function generateSystem(seed: number): SystemData {
 
 	return {
 		name: `${systemName} System`,
+		luminosity: primary.luminosity,
 		bodies,
 		comets,
 		asteroidBelts,

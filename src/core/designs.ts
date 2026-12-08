@@ -1,21 +1,31 @@
 import {
 	type ComponentDef,
+	findComponent,
 	findEngineTier,
+	getHullMaterial,
 	getUnlockedComponents,
 	getUnlockedEngineTiers,
+	type HullMaterialId,
 } from "../data/components";
 import { DESIGN_PRESETS } from "../data/design-presets";
-import type {
-	DesignRole,
-	EngineDesign,
-	ShipDesign,
-	ShipDesignComponent,
+import { crewDeploymentDays } from "../data/research";
+import { EARTH_QUANTITIES, getResourceDef } from "../data/resources";
+import {
+	type DesignRole,
+	type EngineDesign,
+	type ShipDesign,
+	type ShipDesignComponent,
+	STARTER_ENGINE,
 } from "../data/ship-designs";
 import {
+	applyComponentFix,
 	bestUnlockedReactor,
 	computeEngineStats,
+	computeShipResourceCost,
 	computeShipStats,
+	type DesignFix,
 	type DesignIssue,
+	type DesignStats,
 	evaluateDesign,
 } from "../math/ship-design-calc";
 import { AU_TO_KM, planRoundTrip, planTransferLeg } from "../math/ship-physics";
@@ -27,6 +37,7 @@ import { state } from "./state";
 type DesignResult<T> = { ok: true; value: T } | { ok: false; issues: DesignIssue[] };
 
 export interface ShipDesignDraft {
+	hullMaterial?: HullMaterialId;
 	name: string;
 	role?: DesignRole;
 	engineDesignId: string;
@@ -119,16 +130,122 @@ function getLegState(
 		fuelKg: stats.fuelCapacityKg,
 		fuelMod: engine.fuelMod,
 		opBurnKgPerDay: stats.reactorFuelKgPerDay,
+		crewGCap: stats.operationalProfile.effectiveCrewGCap ?? undefined,
+		boilOffPctPerDay: stats.operationalProfile.boilOffPctPerDay,
+		navFuelBonus: stats.operationalProfile.navFuelBonus,
 	};
+}
+
+type YardResources = Readonly<Record<string, number>>;
+
+const FRONTIER_MINERALS = Object.entries(EARTH_QUANTITIES)
+	.filter(([, deposit]) => deposit.qty === 0)
+	.map(([id]) => id);
+
+function mineralShortfall(cost: Record<string, number>, stock: YardResources) {
+	return FRONTIER_MINERALS.filter((id) => (cost[id] ?? 0) > (stock[id] ?? 0));
+}
+
+function frontierDeficit(cost: YardResources, stock: YardResources): number {
+	return FRONTIER_MINERALS.reduce(
+		(total, id) => total + Math.max(0, (cost[id] ?? 0) - (stock[id] ?? 0)),
+		0,
+	);
+}
+
+function usesMissingMinerals(materials: YardResources | undefined, missing: readonly string[]) {
+	return missing.some((id) => (materials?.[id] ?? 0) > 0);
+}
+
+function domesticCandidates(
+	draft: ShipDesignDraft,
+	stats: DesignStats,
+	missing: readonly string[],
+): DesignFix[] {
+	const fixes: DesignFix[] = [];
+	if (usesMissingMinerals(getHullMaterial(draft.hullMaterial).materials, missing)) {
+		fixes.push({ field: "hullMaterial", value: "steel" });
+	}
+	const choices = getUnlockedComponents(state.researchedTechs).filter(
+		(part) => !usesMissingMinerals(part.materials, FRONTIER_MINERALS),
+	);
+	for (const slot of draft.components) {
+		const part = findComponent(slot.componentId);
+		if (!part || !usesMissingMinerals(part.materials, missing)) continue;
+		fixes.push(...domesticComponentFixes(part, slot, choices, stats));
+	}
+	return fixes;
+}
+
+function domesticComponentFixes(
+	part: ComponentDef,
+	slot: ShipDesignComponent,
+	choices: ComponentDef[],
+	stats: DesignStats,
+): DesignFix[] {
+	if (part.category !== "reactor" && part.category !== "sensor-suite") return [];
+	const candidates = choices
+		.filter((candidate) => candidate.category === part.category)
+		.sort((a, b) => (b.powerMW ?? b.surveyLevel ?? 0) - (a.powerMW ?? a.surveyLevel ?? 0));
+	const deficit = stats.requiredPowerMW - stats.powerSupplyMW + (part.powerMW ?? 0) * slot.count;
+	return candidates.map((candidate) => ({
+		field: "components",
+		remove: [part.id],
+		add: {
+			componentId: candidate.id,
+			count: candidate.powerMW ? Math.max(1, Math.ceil(deficit / candidate.powerMW)) : slot.count,
+		},
+	}));
+}
+
+function previewMineralBottleneck(
+	draft: ShipDesignDraft,
+	stats: DesignStats,
+	engineDesign: EngineDesign,
+	stock: YardResources,
+) {
+	const cost = computeShipResourceCost({ ...draft, ...stats, engineDesign });
+	const missing = mineralShortfall(cost, stock);
+	if (!missing.length) return null;
+	const fixes = domesticCandidates(draft, stats, missing);
+	if (usesMissingMinerals(findEngineTier(engineDesign.tierId)?.materials, missing)) {
+		const { powerPct, sizeHS } = engineDesign;
+		fixes.push({ field: "engineSpec", value: { tierId: STARTER_ENGINE.tierId, powerPct, sizeHS } });
+	}
+	const fix = fixes.find((candidate) => {
+		const replacement =
+			candidate.field === "engineSpec"
+				? previewEngine({ ...candidate.value, name: "Nuclear Thermal Engine" })
+				: null;
+		if (replacement && !replacement.ok) return false;
+		const next = {
+			...draft,
+			engineDesign: replacement?.value ?? engineDesign,
+			hullMaterial: candidate.field === "hullMaterial" ? candidate.value : draft.hullMaterial,
+			components:
+				candidate.field === "components"
+					? applyComponentFix(draft.components, candidate)
+					: draft.components,
+		};
+		const result = evaluateDesign(next, state.researchedTechs, stock);
+		return (
+			result.stats &&
+			!result.issues.some((issue) => issue.severity === "block") &&
+			frontierDeficit(computeShipResourceCost({ ...next, ...result.stats }), stock) <
+				frontierDeficit(cost, stock)
+		);
+	});
+	return { minerals: missing.map((id) => getResourceDef(id)?.name ?? id), fix };
 }
 
 export function previewShipDesign(
 	draft: ShipDesignDraft,
 	distanceKm = AU_TO_KM,
 	route?: { origin: string; destination: string },
+	stock?: YardResources,
 ) {
 	const engineDesign = resolveDraftEngine(draft);
-	const { stats, issues } = evaluateDesign({ ...draft, engineDesign }, state.researchedTechs);
+	const { stats, issues } = evaluateDesign({ ...draft, engineDesign }, state.researchedTechs, stock);
 	if (!draft.name.trim()) {
 		issues.push({
 			code: "missing-name",
@@ -165,6 +282,15 @@ export function previewShipDesign(
 		leg: ship && !route ? planTransferLeg(distanceKm, ship, state.fuelBurnMultiplier) : null,
 		routeCheck,
 		missionWarnings,
+		deploymentDays: stats
+			? crewDeploymentDays(
+					stats.crewRequired,
+					stats.operationalProfile.deploymentDays,
+					state.researchedTechs,
+				)
+			: 0,
+		mineralBottleneck:
+			stock && stats && engine ? previewMineralBottleneck(draft, stats, engine, stock) : null,
 	};
 }
 

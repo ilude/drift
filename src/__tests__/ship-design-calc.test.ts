@@ -93,7 +93,7 @@ describe("computeShipStats — basic explorer", () => {
 	const stats = computeShipStats(engine, 1, EXPLORER_COMPONENTS);
 
 	it("dryMassKg sums all component masses plus engine mass", () => {
-		const componentMass = 500 + 1_000 + 1_000 + 800 + 300; // 3600
+		const componentMass = 500 + 400 + 1_000 + 800 + 300; // 3000
 		expect(stats.dryMassKg).toBe(componentMass + engine.massKg);
 	});
 
@@ -177,7 +177,7 @@ describe("computeShipStats — multi-engine accel scaling", () => {
 		const engine = makeEngineDesign();
 		const engineCount = 3;
 		const stats = computeShipStats(engine, engineCount, EXPLORER_COMPONENTS);
-		const componentMass = 500 + 1_000 + 1_000 + 800 + 300;
+		const componentMass = 500 + 400 + 1_000 + 800 + 300;
 		const dryMass = componentMass + engine.massKg * engineCount;
 		const expected = (engine.accelG * engine.massKg * engineCount) / dryMass;
 		expect(stats.accelG).toBeCloseTo(expected, 10);

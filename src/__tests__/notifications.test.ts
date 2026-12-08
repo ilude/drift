@@ -81,7 +81,7 @@ describe("notifications", () => {
 		});
 
 		it("pauses when pause config is true for that type", () => {
-			addNotification("malfunction", "Engine failure");
+			addNotification("malfunction", "Engine failure", { severity: "critical" });
 			expect(state.timeSpeed).toBe(0);
 		});
 
@@ -129,8 +129,6 @@ describe("notifications", () => {
 			addNotification("low-fuel", "msg1");
 			addNotification("low-morale", "msg2");
 			addNotification("malfunction", "msg3");
-			// malfunction pauses, reset speed for test clarity
-			state.timeSpeed = 1;
 			markRead(state.notifications[0].id);
 			expect(getUnreadCount()).toBe(2);
 		});
@@ -222,28 +220,41 @@ describe("notifications", () => {
 	});
 
 	describe("addCoalescedNotification", () => {
-		it("coalesces same-type notification within the default window", () => {
-			const now = Date.now();
-			vi.spyOn(Date, "now").mockReturnValue(now);
-			addCoalescedNotification("survey-complete", "Surveyed Mars", "Mars");
-			// Same type, same window
-			vi.spyOn(Date, "now").mockReturnValue(now + 500);
-			addCoalescedNotification("survey-complete", "Surveyed Ceres", "Ceres");
-			expect(state.notifications).toHaveLength(1);
-			expect(state.notifications[0].message).toContain("Ceres");
+		it("coalesces strictly by type, subject and cause, even when alerts are interleaved", () => {
+			vi.spyOn(Date, "now").mockReturnValue(1_000);
+			const earth = { bodyName: "Earth", cause: "idle factories" };
+			addCoalescedNotification("colony-idle", "Earth factories idle", earth);
+			addCoalescedNotification("colony-idle", "Mars factories idle", { ...earth, bodyName: "Mars" });
+			addCoalescedNotification("colony-idle", "Earth labs idle", { ...earth, cause: "idle labs" });
+			addCoalescedNotification("colony-idle", "Earth factories idle", earth);
+			addCoalescedNotification("colony-idle", "Earth factories idle", earth);
+			expect(
+				state.notifications.map(({ bodyName, message, repeatCount }) => [
+					bodyName,
+					message,
+					repeatCount ?? 1,
+				]),
+			).toEqual([
+				["Mars", "Mars factories idle", 1],
+				["Earth", "Earth labs idle", 1],
+				["Earth", "Earth factories idle", 3],
+			]);
 			vi.restoreAllMocks();
 		});
 
-		it("coalesces without bodyName (else branch) by replacing message", () => {
-			const now = Date.now();
-			vi.spyOn(Date, "now").mockReturnValue(now);
-			addCoalescedNotification("low-fuel", "Fuel critical", "Ship1");
-			// Same type, same window, but no bodyName (triggers else branch at line 54)
-			vi.spyOn(Date, "now").mockReturnValue(now + 500);
-			addCoalescedNotification("low-fuel", "Fuel empty");
-			expect(state.notifications).toHaveLength(1);
-			expect(state.notifications[0].message).toBe("Fuel empty");
-			vi.restoreAllMocks();
+		it("coalesces updates to the same ship alert", () => {
+			const ship = { shipName: "Ship 1", cause: "Fuel depletion" };
+			addCoalescedNotification("low-fuel", "Fuel critical", ship);
+			addCoalescedNotification("low-fuel", "Fuel empty", ship);
+			expect(state.notifications).toMatchObject([{ ...ship, message: "Fuel empty", repeatCount: 2 }]);
+		});
+
+		it("keeps ship destruction events distinct even with matching subjects and causes", () => {
+			const alert = { shipName: "Ship 1", cause: "Hull failure" };
+			addCoalescedNotification("ship-destroyed", "Ship 1 destroyed", alert);
+			addCoalescedNotification("ship-destroyed", "Ship 1 destroyed", alert);
+			expect(state.notifications).toHaveLength(2);
+			expect(state.notifications[0].id).not.toBe(state.notifications[1].id);
 		});
 
 		it("creates a new entry outside the coalescing window", () => {
@@ -251,7 +262,7 @@ describe("notifications", () => {
 			vi.spyOn(Date, "now").mockReturnValue(now);
 			addCoalescedNotification("survey-complete", "Surveyed Mars", "Mars");
 			vi.spyOn(Date, "now").mockReturnValue(now + 5000);
-			addCoalescedNotification("survey-complete", "Surveyed Ceres", "Ceres");
+			addCoalescedNotification("survey-complete", "Surveyed Mars again", "Mars");
 			expect(state.notifications).toHaveLength(2);
 			vi.restoreAllMocks();
 		});
@@ -271,7 +282,7 @@ describe("notifications", () => {
 			vi.spyOn(Date, "now").mockReturnValue(now);
 			addCoalescedNotification("survey-complete", "Surveyed Mars", "Mars", 500);
 			vi.spyOn(Date, "now").mockReturnValue(now + 600);
-			addCoalescedNotification("survey-complete", "Surveyed Ceres", "Ceres", 500);
+			addCoalescedNotification("survey-complete", "Surveyed Mars again", "Mars", 500);
 			expect(state.notifications).toHaveLength(2);
 			vi.restoreAllMocks();
 		});

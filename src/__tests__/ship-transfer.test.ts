@@ -628,6 +628,7 @@ function makeTransferShip(
 ): ShipEntry {
 	return {
 		shipState: "transferring",
+		maintenance: { hullIntegrity: 100 },
 		transferTarget,
 		hostPlanetName: "Earth",
 		transferFuelTotal: 5_000,

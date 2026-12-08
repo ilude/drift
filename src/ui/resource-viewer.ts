@@ -1,6 +1,7 @@
 import { addNotification } from "../core/notifications";
 import { state } from "../core/state";
 import { RESOURCES } from "../data/resources";
+import { formatMass } from "../math/ship-design-calc";
 import type { AsteroidInfo } from "../types";
 import { isShipEntry, isSurveyable } from "../types";
 
@@ -10,6 +11,7 @@ import { isShipEntry, isSurveyable } from "../types";
 
 interface DepositCell {
 	quantity: number;
+	massLabel: string;
 	accessibility: number;
 	miningValue: number;
 }
@@ -61,7 +63,12 @@ function buildDeposits(
 	for (const d of deposits) {
 		if (d.minSurveyLevel > surveyLevel) continue;
 		const val = Math.round(d.quantity * d.accessibility);
-		cells[d.resourceId] = { quantity: d.quantity, accessibility: d.accessibility, miningValue: val };
+		cells[d.resourceId] = {
+			quantity: d.quantity,
+			massLabel: formatMass(d.quantity),
+			accessibility: d.accessibility,
+			miningValue: val,
+		};
 		totalValue += val;
 	}
 	return { cells, totalValue };
@@ -447,14 +454,14 @@ function fmtK(n) {
 
 function fmtCell(dep) {
 	if (!dep) return "";
-	if (cellMode === "qty") return fmtK(dep.quantity);
+	if (cellMode === "qty") return dep.massLabel;
 	if (cellMode === "access") return Math.round(dep.accessibility * 100) + "%";
 	return fmtK(dep.miningValue);
 }
 
 function cellTitle(dep, resName) {
 	if (!dep) return "";
-	return resName + ": " + dep.quantity.toLocaleString() + "t, " + Math.round(dep.accessibility * 100) + "% access, value " + dep.miningValue.toLocaleString();
+	return resName + ": " + dep.massLabel + ", " + Math.round(dep.accessibility * 100) + "% access, value " + dep.miningValue.toLocaleString();
 }
 
 function getFiltered() {

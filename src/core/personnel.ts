@@ -1,8 +1,10 @@
-import { RESEARCH_CATEGORIES } from "../data/research";
+import { findResearch, RESEARCH_CATEGORIES } from "../data/research";
+import { getHarshTraining } from "../math/site";
 import type {
 	AcademyTrack,
 	AdministratorState,
 	ColonyState,
+	OfficerSkills,
 	OfficerState,
 	PersonnelState,
 	ScientistState,
@@ -11,7 +13,8 @@ import type {
 import { findShip, listShips, listShipsAtBody } from "./entities";
 import { getGovernor } from "./governor";
 import { addCoalescedNotification } from "./notifications";
-import { resolveShipSensorLevel } from "./ship-utils";
+import { resolveOperationalProfile, resolveShipSensorLevel } from "./ship-utils";
+import { getColonyHabitability } from "./site-profiles";
 import { PERSONNEL_HISTORY_LIMIT, state } from "./state";
 
 export const ACADEMY_TRACKS = ["science", "naval", "administration"] as const;
@@ -212,15 +215,92 @@ export function computeAcademyProgress(
 	return (ACADEMY_BASE_RATE * academyCount * trainingQuality * simDtDays) / state.trainingMultiplier;
 }
 
+export const INSTRUCTOR_FOCUS = ["navigation", "survey", "engineering", "leadership"] as const;
+
+export function getAcademyInstructor(colony: ColonyState): OfficerState | undefined {
+	const officer = state.officers.get(colony.instructorId ?? "");
+	return officer &&
+		!officer.deceased &&
+		officer.colonyBodyName === colony.bodyName &&
+		officer.assignment?.kind === "academy" &&
+		officer.assignment.bodyName === colony.bodyName
+		? officer
+		: undefined;
+}
+
+export function getAcademyInstructorCandidates(colony: ColonyState): OfficerState[] {
+	return [...state.officers.values()].filter(
+		(officer) =>
+			!officer.deceased && !officer.assignment && officer.colonyBodyName === colony.bodyName,
+	);
+}
+
+export function getInstructorFocus(officer: OfficerState): keyof OfficerSkills {
+	return INSTRUCTOR_FOCUS.reduce((best, skill) =>
+		officer.skills[skill] > officer.skills[best] ? skill : best,
+	);
+}
+
+export function getInstructorSkillBonus(officer: OfficerState, focus: keyof OfficerSkills): number {
+	return Math.min(0.5, Math.max(0, officer.skills[focus])) * 0.3;
+}
+
+export function assignAcademyInstructor(
+	colony: ColonyState,
+	officerId: string | null,
+	focus?: keyof OfficerSkills,
+): boolean {
+	if (state.colonies.get(colony.bodyName) !== colony) return false;
+	const previous = getAcademyInstructor(colony);
+	const next =
+		officerId &&
+		(previous?.id === officerId
+			? previous
+			: getAcademyInstructorCandidates(colony).find((officer) => officer.id === officerId));
+	if (officerId !== null && (!next || !colony.installations.academy)) return false;
+	if (previous && previous !== next) {
+		previous.assignment = null;
+		recordPersonnelHistory(previous, `Relieved as academy instructor at ${colony.bodyName}`);
+	}
+	colony.instructorId = next ? next.id : null;
+	colony.instructorFocus = next
+		? (focus ?? (previous === next ? colony.instructorFocus : null) ?? getInstructorFocus(next))
+		: null;
+	if (next && next !== previous) {
+		next.assignment = { kind: "academy", bodyName: colony.bodyName };
+		recordPersonnelHistory(next, `Assigned as academy instructor at ${colony.bodyName}`);
+	}
+	return true;
+}
+
+function applyGraduateBonuses(graduate: Person, colony: ColonyState, harshSkill: number): void {
+	if (harshSkill > 0) {
+		graduate.traits.push("Hardened");
+		const skills = "skills" in graduate ? graduate.skills : graduate.categoryBonuses;
+		for (const [key, current] of Object.entries(skills))
+			Object.assign(skills, { [key]: Math.min(0.5, current + harshSkill) });
+	}
+	if (!("rank" in graduate)) return;
+	const instructor = getAcademyInstructor(colony);
+	if (!instructor) return;
+	const focus = colony.instructorFocus ?? getInstructorFocus(instructor);
+	graduate.skills[focus] = Math.min(
+		0.5,
+		graduate.skills[focus] + getInstructorSkillBonus(instructor, focus),
+	);
+	recordPersonnelHistory(graduate, `Trained under ${instructor.name} (${focus})`);
+}
+
 export function tickAcademyTraining(
 	colony: ColonyState,
 	simDtDays: number,
 	trainingQuality: number,
 	schoolBonus: number,
 ): void {
+	const harsh = getHarshTraining(getColonyHabitability(colony));
 	colony.academyProgress += computeAcademyProgress(
 		colony.installations.academy,
-		trainingQuality,
+		trainingQuality * harsh.rate,
 		simDtDays,
 	);
 	while (colony.academyProgress >= 1) {
@@ -236,12 +316,13 @@ export function tickAcademyTraining(
 			graduate,
 			`Graduated from the ${colony.name} academy (${ACADEMY_TRACK_LABELS[track]})`,
 		);
+		applyGraduateBonuses(graduate, colony, harsh.skill);
 		const role =
 			track === "naval" ? "naval officer" : track === "administration" ? "administrator" : "scientist";
 		addCoalescedNotification(
 			track === "science" ? "scientist-graduated" : "personnel-graduated",
 			`New ${role} graduated at ${colony.name}`,
-			colony.bodyName,
+			{ bodyName: colony.bodyName, cause: track },
 			60_000,
 		);
 	}
@@ -287,7 +368,9 @@ export function getPersonnelAtColony(bodyName: string) {
 }
 
 export function getScientistsAtColony(bodyName: string): ScientistState[] {
-	return [...state.scientists.values()].filter((person) => person.colonyBodyName === bodyName);
+	return [...state.scientists.values()].filter(
+		(person) => !person.deceased && person.colonyBodyName === bodyName,
+	);
 }
 
 function remainingResearchLabs(colony: ColonyState): number {
@@ -324,14 +407,44 @@ export function setScientistLabs(scientistId: string, requestedLabs: number): bo
 }
 
 export function getPersonnelPort(ship: ShipEntry): string | null {
-	return ship.shipState === "orbiting" &&
-		!ship.stationTarget &&
-		state.colonies.has(ship.hostPlanetName)
-		? ship.hostPlanetName
+	const station = ship.stationTarget ?? ship.hostPlanetName;
+	return !ship.status &&
+		ship.maintenance.hullIntegrity > 0 &&
+		ship.shipState === "orbiting" &&
+		state.colonies.has(station)
+		? station
 		: null;
 }
 
-export function getCaptainCandidates(ship: ShipEntry): OfficerState[] {
+function isPopulatedPort(bodyName: string): boolean {
+	return (state.colonies.get(bodyName)?.population ?? 0) > 0;
+}
+
+export function getPersonnelDestinations(origin: string): ColonyState[] {
+	return [...state.colonies.values()].filter(
+		(colony) => colony.bodyName !== origin && isPopulatedPort(colony.bodyName),
+	);
+}
+
+export function canReassignCommand(officer: OfficerState, port: string): boolean {
+	const assignment = officer.assignment;
+	if (!assignment) return true;
+	if (assignment.kind === "ship") {
+		const [origin] = findShip(assignment.shipName);
+		return !!origin && origin.captainId === officer.id && getPersonnelPort(origin) === port;
+	}
+	if (assignment.kind !== "fleet") return false;
+	const fleet = state.fleets.get(assignment.fleetId);
+	const [flagship] = fleet?.flagshipName ? findShip(fleet.flagshipName) : [null];
+	return !!flagship && fleet?.captainId === officer.id && getPersonnelPort(flagship) === port;
+}
+
+function canHaveCaptain(ship: ShipEntry): boolean {
+	return ship.crew.count !== 0 && !resolveOperationalProfile(ship)?.positronicBridge;
+}
+
+export function getCaptainCandidates(ship: ShipEntry, allowReassignment = false): OfficerState[] {
+	if (!canHaveCaptain(ship)) return [];
 	const port = getPersonnelPort(ship);
 	if (!port) return [];
 	const design = ship.designId ? state.shipDesigns.get(ship.designId) : undefined;
@@ -344,7 +457,13 @@ export function getCaptainCandidates(ship: ShipEntry): OfficerState[] {
 		skills.leadership +
 		Math.min(30, experience) / 300;
 	return [...state.officers.values()]
-		.filter((person) => person.colonyBodyName === port && !person.assignment)
+		.filter(
+			(person) =>
+				!person.deceased &&
+				person.colonyBodyName === port &&
+				(!person.assignment ||
+					(allowReassignment && person.id !== ship.captainId && canReassignCommand(person, port))),
+		)
 		.sort((a, b) => score(b) - score(a) || a.id.localeCompare(b.id));
 }
 
@@ -377,19 +496,29 @@ export function describeCommandCandidate(person: OfficerState | AdministratorSta
 			? { lieutenant: "Lt", captain: "Capt", commodore: "Commodore" }[person.rank]
 			: "Administrator";
 	const traits =
-		"caution" in person ? getOfficerCautionLabel(person.caution) : person.traits.join(", ");
+		"caution" in person
+			? [
+					getOfficerCautionLabel(person.caution),
+					...(person.traits.includes("Hardened") ? ["Hardened"] : []),
+				].join(", ")
+			: person.traits.join(", ");
 	return `${person.name} · ${rank} · ${topSkills}${traits ? ` · ${traits}` : ""}`;
 }
 
 export function describePersonnelDuty(person: Person): string {
 	if ("activeProjectTechId" in person) {
-		if (person.activeProjectTechId) return "Leading research (boarding unassigns)";
-		if (person.assignedLabs || person.projectQueue.length)
-			return "Labs or projects assigned (boarding unassigns)";
+		if (person.activeProjectTechId) {
+			const name = findResearch(person.activeProjectTechId)?.name ?? person.activeProjectTechId;
+			return `Boarding pauses ${name} and frees ${person.assignedLabs} lab(s)`;
+		}
+		if (person.assignedLabs) return `Boarding frees ${person.assignedLabs} lab(s)`;
+		if (person.projectQueue.length) return "Queued projects wait until reassigned to labs";
 		return "Idle";
 	}
 	const assignment = person.assignment;
 	switch (assignment?.kind) {
+		case "academy":
+			return `Instructor at ${assignment.bodyName} (boarding vacates billet)`;
 		case "colony":
 			return `Governor of ${assignment.bodyName} (boarding unassigns)`;
 		case "ship":
@@ -403,13 +532,53 @@ export function describePersonnelDuty(person: Person): string {
 	}
 }
 
+export function describeCommandOrigin(officer: OfficerState): string {
+	const assignment = officer.assignment;
+	if (assignment?.kind === "ship")
+		return `Reassigns from ${assignment.shipName}; it loses its captain`;
+	if (assignment?.kind === "fleet") {
+		const fleet = state.fleets.get(assignment.fleetId);
+		return `Reassigns from ${fleet?.name ?? "fleet command"}; its fleet bonuses are lost`;
+	}
+	return `From the idle roster at ${officer.colonyBodyName ?? "port"}`;
+}
+
+export function releaseCommandForReassignment(officer: OfficerState, port: string): boolean {
+	if (!canReassignCommand(officer, port)) return false;
+	const assignment = officer.assignment;
+	if (assignment?.kind === "ship") {
+		const [origin] = findShip(assignment.shipName);
+		return !!origin && assignCaptain(origin, null);
+	}
+	if (assignment?.kind === "fleet") {
+		const fleet = state.fleets.get(assignment.fleetId);
+		if (!fleet) return false;
+		fleet.captainId = null;
+		officer.assignment = null;
+		recordPersonnelHistory(officer, `Relieved of command of ${fleet.name}`);
+	}
+	return true;
+}
+
 /** Clearing or changing captains is only possible at a colony. */
-export function assignCaptain(ship: ShipEntry, officerId: string | null): boolean {
+export function assignCaptain(
+	ship: ShipEntry,
+	officerId: string | null,
+	allowReassignment = false,
+): boolean {
 	const port = getPersonnelPort(ship);
 	if (!port || ship.maintenance.hullIntegrity <= 0) return false;
 	if (officerId === ship.captainId) return true;
 	const next = officerId === null ? undefined : state.officers.get(officerId);
-	if (officerId !== null && (!next || next.assignment || next.colonyBodyName !== port)) return false;
+	if (
+		officerId !== null &&
+		(!canHaveCaptain(ship) ||
+			!next ||
+			next.deceased ||
+			next.colonyBodyName !== port ||
+			(next.assignment && (!allowReassignment || !releaseCommandForReassignment(next, port))))
+	)
+		return false;
 	const previous = state.officers.get(ship.captainId ?? "");
 	if (previous?.assignment?.kind === "ship" && previous.assignment.shipName === ship.data.name) {
 		previous.assignment = null;
@@ -433,7 +602,7 @@ export function getAdministratorCandidates(bodyName: string): AdministratorState
 	const score = ({ skills }: AdministratorState) =>
 		skills.construction + skills.logistics + skills.science;
 	return [...state.administrators.values()]
-		.filter((person) => person.colonyBodyName === bodyName && !person.assignment)
+		.filter((person) => !person.deceased && person.colonyBodyName === bodyName && !person.assignment)
 		.sort((a, b) => score(b) - score(a) || a.id.localeCompare(b.id));
 }
 
@@ -443,7 +612,14 @@ export function assignAdministrator(bodyName: string, administratorId: string | 
 	const previous = getGovernor(colony, state);
 	if ((colony.governorId ?? null) === administratorId) return administratorId === null || !!previous;
 	const next = administratorId === null ? undefined : state.administrators.get(administratorId);
-	if (administratorId !== null && (!next || next.assignment || next.colonyBodyName !== bodyName))
+	if (
+		administratorId !== null &&
+		(colony.population <= 0 ||
+			!next ||
+			next.deceased ||
+			next.assignment ||
+			next.colonyBodyName !== bodyName)
+	)
 		return false;
 	if (previous) {
 		previous.assignment = null;
@@ -459,8 +635,12 @@ export function assignAdministrator(bodyName: string, administratorId: string | 
 
 export function getPersonnelVacancies() {
 	return {
-		ships: listShips().filter((ship) => !ship.captainId && ship.maintenance.hullIntegrity > 0),
-		colonies: [...state.colonies.values()].filter((colony) => !getGovernor(colony, state)),
+		ships: listShips().filter(
+			(ship) => !ship.captainId && ship.maintenance.hullIntegrity > 0 && canHaveCaptain(ship),
+		),
+		colonies: [...state.colonies.values()].filter(
+			(colony) => colony.population > 0 && !getGovernor(colony, state),
+		),
 		fleets: [...state.fleets.values()].filter((fleet) => !fleet.captainId),
 	};
 }
@@ -505,8 +685,11 @@ function releaseAssignment(person: Person): boolean {
 		return !!ship && ship.captainId === person.id && assignCaptain(ship, null);
 	} else if (person.assignment?.kind === "colony") {
 		return assignAdministrator(person.assignment.bodyName, null);
-	} else if (person.assignment) {
-		return false;
+	} else if (person.assignment?.kind === "academy") {
+		const colony = state.colonies.get(person.assignment.bodyName);
+		return !!colony && colony.instructorId === person.id && assignAcademyInstructor(colony, null);
+	} else if ("rank" in person && person.assignment?.kind === "fleet") {
+		return !!person.colonyBodyName && releaseCommandForReassignment(person, person.colonyBodyName);
 	}
 	return true;
 }
@@ -521,10 +704,11 @@ export function boardPersonnel(
 	const port = getPersonnelPort(ship);
 	if (
 		!person ||
+		person.deceased ||
 		!port ||
 		person.colonyBodyName !== port ||
 		destinationBodyName === port ||
-		!state.colonies.has(destinationBodyName) ||
+		!isPopulatedPort(destinationBodyName) ||
 		ship.maintenance.hullIntegrity <= 0 ||
 		getDeadheadBerths(ship) <= 0 ||
 		!releaseAssignment(person)
@@ -534,6 +718,39 @@ export function boardPersonnel(
 	person.colonyBodyName = null;
 	recordPersonnelHistory(person, `Boarded ${ship.data.name} for ${destinationBodyName}`);
 	return true;
+}
+
+/** Resolve casualties before clearing the ship's roster. A staffed colony can recover survivors. */
+export function recordShipLossPersonnel(
+	ship: ShipEntry,
+	location: string,
+	rescuePort: string | null,
+) {
+	const captain = state.officers.get(ship.captainId ?? "");
+	const passengers = (ship.passengers ?? []).flatMap(({ personId }) => {
+		const person = findPerson(personId);
+		return person ? [person] : [];
+	});
+	for (const person of new Set(captain ? [captain, ...passengers] : passengers)) {
+		const event = rescuePort ? `Rescued at ${rescuePort}` : `Died at ${location}`;
+		person.serviceRecord = [
+			...(person.serviceRecord ?? []).slice(-19),
+			{
+				day: state.simTime.days,
+				event,
+				shipName: ship.data.name,
+			},
+		];
+		person.colonyBodyName = rescuePort;
+		if (!rescuePort) person.deceased = true;
+	}
+	if (captain?.assignment?.kind === "ship") captain.assignment = null;
+	ship.captainId = null;
+	ship.passengers = [];
+	return {
+		captainName: captain?.name ?? null,
+		passengerNames: passengers.map((person) => person.name),
+	};
 }
 
 export function updateCaptainLocation(ship: ShipEntry): void {
@@ -546,7 +763,7 @@ export function updateCaptainLocation(ship: ShipEntry): void {
 export function disembarkArrivingPersonnel(ship: ShipEntry, arrivalTarget: string): void {
 	updateCaptainLocation(ship);
 	if (
-		!state.colonies.has(arrivalTarget) ||
+		!isPopulatedPort(arrivalTarget) ||
 		getPersonnelPort(ship) !== arrivalTarget ||
 		!ship.passengers?.length
 	)

@@ -3,17 +3,23 @@
 // The commander interprets those rules, applying experience and judgment to override them
 // when the situation calls for it. The result is passed to the ship's crew to execute.
 
-import { computeTotalFuelCost } from "../math/ship-physics";
+import { burnAcceleration, quoteTransferLeg } from "../math/ship-physics";
 import { distanceKmBetween } from "../math/transfer";
 import type { CommandCondition, CommandResult, Result, ShipEntry } from "../types";
 import { isSurveyable } from "../types";
-import { getNearestColonyForShip, hasColony } from "./colonies";
+import { getMissionTransferTarget } from "./cargo";
+import {
+	canGrantShoreLeave,
+	canRefuel,
+	colonyOffersService,
+	getNearestColonyForShip,
+} from "./colonies";
 import {
 	checkCondition,
 	commandToResult,
 	evaluateCommandTree,
-	getHullWearAge,
-	hullCeiling,
+	getShipHullCeiling,
+	isExecutableOrder,
 } from "./commands";
 import { findBody } from "./entities";
 import { getFleetDirective } from "./fleets";
@@ -25,12 +31,15 @@ import {
 	resolveCommander,
 	resolveShipPhysics,
 	resolveShipSensorLevel,
+	shipUsesCrewMorale,
 } from "./ship-utils";
 import { state } from "./state";
 import { computeSurveyPlan } from "./survey-planner";
 
 export function isAtColony(ship: ShipEntry): boolean {
-	return ship.shipState === "orbiting" && hasColony(ship.hostPlanetName);
+	return (
+		ship.shipState === "orbiting" && canGrantShoreLeave(ship.stationTarget ?? ship.hostPlanetName)
+	);
 }
 
 // --- Judgment constants ---
@@ -61,7 +70,7 @@ function checkConditionWithThreshold(
 		case "fuel-below":
 			return (ship.fuelKg / ship.fuelCapacityKg) * 100 < threshold;
 		case "morale-below":
-			return ship.crew.morale < threshold;
+			return shipUsesCrewMorale(ship) && ship.crew.morale < threshold;
 		case "hull-below":
 			return ship.maintenance.hullIntegrity < threshold;
 		case "supplies-below":
@@ -90,18 +99,19 @@ export function checkPreemptiveService(
 		return null;
 	}
 	// Only applies when at a colony (where servicing is possible)
-	if (ship.shipState !== "orbiting" || !hasColony(ship.hostPlanetName)) {
+	if (ship.shipState !== "orbiting") {
 		return null;
 	}
 
 	const j = resolveCommander(ship).caution;
 
 	for (const entry of ship.commandTree.entries) {
-		if (!entry.enabled) continue;
+		if (!isExecutableOrder(ship, entry)) continue;
 		const cond = entry.condition;
+		const result = commandToResult(entry.command, entry.target);
 		if (
 			cond.type === "always" ||
-			!isMaintenanceAction(commandToResult(entry.command, entry.target)?.action)
+			!colonyOffersService(ship.stationTarget ?? ship.hostPlanetName, result?.action)
 		)
 			continue;
 
@@ -109,11 +119,11 @@ export function checkPreemptiveService(
 		let effective = cond.threshold + (100 - cond.threshold) * j * PREEMPTIVE_BUFFER;
 		// Cap hull threshold at hull ceiling — can't demand more than the ship can achieve
 		if (cond.type === "hull-below") {
-			const ceiling = hullCeiling(getHullWearAge(ship), ship.maintenance.lastRefitAge);
+			const ceiling = getShipHullCeiling(ship);
 			effective = Math.min(effective, ceiling);
 		}
 		if (checkConditionWithThreshold(cond.type, effective, ship)) {
-			return commandToResult(entry.command, entry.target);
+			return result;
 		}
 	}
 	return null;
@@ -175,7 +185,8 @@ function checkDeferMaintenance(
 	// Only applies while orbiting (not mid-transfer)
 	if (ship.shipState !== "orbiting") return null;
 	// Only applies at non-colony locations (at a colony, just do the maintenance)
-	if (hasColony(ship.hostPlanetName)) return null;
+	if (colonyOffersService(ship.stationTarget ?? ship.hostPlanetName, pendingResult.action))
+		return null;
 	const maxLevel = resolveShipSensorLevel(ship);
 	if (!hasUnsurvedWorkAtHost(ship.hostPlanetName, maxLevel)) return null;
 
@@ -184,7 +195,7 @@ function checkDeferMaintenance(
 	if (j < 0.2) return null;
 
 	for (const entry of ship.commandTree.entries) {
-		if (!entry.enabled) continue;
+		if (!isExecutableOrder(ship, entry)) continue;
 		const cond = entry.condition;
 		if (cond.type === "always") continue;
 
@@ -217,15 +228,14 @@ function estimateReturnFuelKg(ship: ShipEntry): number | null {
 	const distKm = distanceKmBetween(host, colony);
 	if (distKm < 1) return 0;
 	const physics = resolveShipPhysics(ship);
-	const cost = computeTotalFuelCost(
+	const cost = quoteTransferLeg(
 		distKm,
-		physics.accelG,
-		physics.ispS,
-		physics.dryMassKg,
-		ship.fuelCapacityKg,
+		{
+			...physics,
+			accelG: burnAcceleration(physics.accelG, ship.burnMode),
+			fuelCapacityKg: ship.fuelCapacityKg,
+		},
 		state.fuelBurnMultiplier,
-		physics.fuelMod,
-		physics.opBurnKgPerDay,
 	);
 	return cost.totalFuelKg;
 }
@@ -254,7 +264,7 @@ export function computeRefuelDeferralScore(
 function checkDeferRefuel(ship: ShipEntry, pendingResult: CommandResult): CommandResult | null {
 	if (pendingResult.action !== "refuel") return null;
 	if (ship.shipState !== "orbiting") return null;
-	if (hasColony(ship.hostPlanetName)) return null;
+	if (canRefuel(ship.stationTarget ?? ship.hostPlanetName)) return null;
 
 	if (resolveCommander(ship).initiative < 0.2) return null;
 
@@ -334,7 +344,7 @@ export function resolveShipDirective(ship: ShipEntry, orders: DirectiveOrders): 
 	)
 		return { source: "physical" };
 	const immediate = ship.immediateCommand;
-	if (immediate?.enabled)
+	if (immediate && isExecutableOrder(ship, immediate))
 		return { source: "immediate", command: commandToResult(immediate.command, immediate.target) };
 	if (orders.safety) return { source: "safety", command: orders.safety };
 	const fleet = orders.fleet ?? getFleetDirective(ship);
@@ -357,7 +367,7 @@ export function getCommanderOrders(ship: ShipEntry): DirectiveOrders {
 	// unconditional service/transfer standing order is not a safety override.
 	const safetyEntry = ship.commandTree.entries.find(
 		(entry) =>
-			entry.enabled &&
+			isExecutableOrder(ship, entry) &&
 			entry.condition.type !== "always" &&
 			isMaintenanceAction(commandToResult(entry.command, entry.target)?.action) &&
 			checkCondition(entry.condition, ship),
@@ -369,11 +379,9 @@ export function getCommanderOrders(ship: ShipEntry): DirectiveOrders {
 		).action;
 		if (isMaintenanceAction(service.action)) return { safety: service, standing, fleet };
 	}
+	const missionTarget = getMissionTransferTarget(ship);
 	const departure: CommandResult | null =
-		fleet ??
-		(step?.type === "transfer-to" && step.target !== ship.hostPlanetName
-			? { action: "transfer", target: step.target }
-			: null);
+		fleet ?? (missionTarget ? { action: "transfer", target: missionTarget } : null);
 	return {
 		safety:
 			departure && (checkHoldForTanker(ship, departure) ?? checkPreemptiveService(ship, departure)),
@@ -385,7 +393,9 @@ export function getCommanderOrders(ship: ShipEntry): DirectiveOrders {
 export function commanderDecide(ship: ShipEntry): Result<CommandResult> {
 	const [result, found] = evaluateCommandTree(ship);
 	if (!found) return err();
-	const best = ship.immediateCommand?.enabled ? result : scoreDecision(ship, result).action;
+	const immediate = ship.immediateCommand;
+	const best =
+		immediate && isExecutableOrder(ship, immediate) ? result : scoreDecision(ship, result).action;
 	prepareCommanderAction(ship, best);
 	return ok(best);
 }

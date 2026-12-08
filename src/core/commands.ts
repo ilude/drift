@@ -2,7 +2,7 @@
 // This is the "dumb computer" — it evaluates rules top-to-bottom without judgment.
 // The commander (commander.ts) interprets these results and applies judgment overrides.
 
-import { planTransferLeg } from "../math/ship-physics";
+import { burnAcceleration, fuelAfterStation, planTransferLeg } from "../math/ship-physics";
 import { distanceKmBetween } from "../math/transfer";
 import type {
 	BodyEntry,
@@ -16,17 +16,37 @@ import type {
 } from "../types";
 import { isShipEntry, isSurveyable } from "../types";
 import {
+	canGrantShoreLeave,
+	canService,
 	consumeColonyFuel,
 	consumeColonySupplies,
+	getNearestColonyForShip,
 	getRefuelQualityForShip,
 	getServiceQualityForShip,
+	hasStockpile,
 } from "./colonies";
 import { isAtColony, learnFromMalfunction } from "./commander";
 import { findBody, findShip } from "./entities";
-import { getClaimedTargets, onIntentChange } from "./intents";
+import { removeFleetShip } from "./fleets";
+import { clearIntent, getClaimedTargets, onIntentChange } from "./intents";
+import { addCoalescedNotification, addNotification } from "./notifications";
+import { recordShipLossPersonnel } from "./personnel";
 import { err, ok } from "./result";
-import { resolveCommander, resolveShipPhysics, resolveShipSensorLevel } from "./ship-utils";
+import {
+	getCrewDaysAway,
+	getShipFleet,
+	getStationFuelUse,
+	resolveAssignedCaptain,
+	resolveCommander,
+	resolveCrewDeploymentLimit,
+	resolveOperationalProfile,
+	resolveShipPhysics,
+	resolveShipSensorLevel,
+	shipUsesCrewMorale,
+} from "./ship-utils";
+import { getSiteProfileAt } from "./site-profiles";
 import { state } from "./state";
+import { estimateShipLeg } from "./transfers";
 import { seededRandom } from "./utils";
 
 export function checkCondition(condition: CommandCondition, ship: ShipEntry): boolean {
@@ -36,7 +56,7 @@ export function checkCondition(condition: CommandCondition, ship: ShipEntry): bo
 		case "fuel-below":
 			return (ship.fuelKg / ship.fuelCapacityKg) * 100 < condition.threshold;
 		case "morale-below":
-			return ship.crew.morale < condition.threshold;
+			return shipUsesCrewMorale(ship) && ship.crew.morale < condition.threshold;
 		case "hull-below":
 			return ship.maintenance.hullIntegrity < condition.threshold;
 		case "supplies-below":
@@ -74,16 +94,20 @@ export function commandToResult(
 	}
 }
 
+export function isExecutableOrder(ship: ShipEntry, entry: CommandEntry): boolean {
+	return entry.enabled && (entry.command !== "shore-leave" || shipUsesCrewMorale(ship));
+}
+
 export function evaluateCommandTree(
 	ship: ShipEntry,
 	includeImmediate = true,
 ): Result<CommandResult> {
-	if (includeImmediate && ship.immediateCommand?.enabled) {
+	if (includeImmediate && ship.immediateCommand && isExecutableOrder(ship, ship.immediateCommand)) {
 		return ok(commandToResult(ship.immediateCommand.command, ship.immediateCommand.target));
 	}
 
 	for (const entry of ship.commandTree.entries) {
-		if (!entry.enabled) continue;
+		if (!isExecutableOrder(ship, entry)) continue;
 		if (checkCondition(entry.condition, ship)) {
 			return ok(commandToResult(entry.command, entry.target));
 		}
@@ -122,11 +146,26 @@ const OVERHAUL_MORALE_PER_DAY = 0.5; // +0.5 morale/day during overhaul ("workin
 // 0 years since refit: 100%, 10y: 85%, 20y: 70%, 30y: 55%, floor: 30%
 export const OVERHAUL_CEILING_RECOVERY = 0.4; // overhaul recovers 40% of the gap between lastRefitAge and totalAge
 export function getHullWearAge(ship: ShipEntry): number {
-	return ship.maintenance.totalAge - (ship.maintenance.hullWearSavedDays ?? 0);
+	return (
+		ship.maintenance.totalAge +
+		(ship.maintenance.sprintWearDays ?? 0) -
+		(ship.maintenance.hullWearSavedDays ?? 0)
+	);
 }
 
-export function hullCeiling(totalAge: number, lastRefitAge: number): number {
-	const yearsSinceRefit = (totalAge - lastRefitAge) / 365;
+export function getShipHullCeiling(
+	ship: ShipEntry,
+	refitAge = ship.maintenance.lastRefitAge,
+): number {
+	return hullCeiling(
+		getHullWearAge(ship),
+		refitAge,
+		resolveOperationalProfile(ship)?.wearMultiplier,
+	);
+}
+
+export function hullCeiling(totalAge: number, lastRefitAge: number, wearMultiplier = 1): number {
+	const yearsSinceRefit = (Math.max(0, totalAge - lastRefitAge) * wearMultiplier) / 365;
 	return Math.max(30, 100 - yearsSinceRefit * 1.5);
 }
 
@@ -140,6 +179,7 @@ export function bathtubFailRate(
 	morale: number,
 	experience: number,
 	engineering = 0,
+	riskMultiplier = 1,
 ): number {
 	const years = daysSinceOverhaul / 365;
 
@@ -164,7 +204,10 @@ export function bathtubFailRate(
 	const expReduction = Math.min(0.2, experience * 0.005);
 	const crewFactor = moraleFactor * (1 - expReduction);
 
-	return baseRate * integrityMultiplier * crewFactor * (1 - engineering);
+	return Math.max(
+		0,
+		Math.min(1, baseRate * integrityMultiplier * crewFactor * (1 - engineering) * riskMultiplier),
+	);
 }
 
 type SimRates = {
@@ -188,8 +231,15 @@ const _cachedRates: SimRates = {
 function computeSimRates(ship: ShipEntry): SimRates {
 	const dqRepair = getServiceQualityForShip(ship);
 	const dqRefuel = getRefuelQualityForShip(ship);
-	_cachedRates.moraleRate = (MORALE_RECOVERY_PER_DAY * dqRepair) / state.moraleMultiplier;
-	_cachedRates.overhaulMoraleRate = (OVERHAUL_MORALE_PER_DAY * dqRepair) / state.moraleMultiplier;
+	const armorHp =
+		ship.designStats?.armorHp ?? state.shipDesigns.get(ship.designId ?? "")?.armorHp ?? 0;
+	const moraleSite =
+		ship.shipState === "orbiting" &&
+		getSiteProfileAt(ship.stationTarget ?? ship.hostPlanetName, armorHp >= 30);
+	const moraleQuality = dqRepair * (moraleSite ? moraleSite.multipliers.dockedMorale : 1);
+	_cachedRates.moraleRate = (MORALE_RECOVERY_PER_DAY * moraleQuality) / state.moraleMultiplier;
+	_cachedRates.overhaulMoraleRate =
+		(OVERHAUL_MORALE_PER_DAY * moraleQuality) / state.moraleMultiplier;
 	_cachedRates.repairRate = (HULL_REPAIR_PER_DAY * dqRepair) / state.repairMultiplier;
 	_cachedRates.repairCrewRate = (SHORE_LEAVE_REPAIR_PER_DAY * dqRepair) / state.repairMultiplier;
 	_cachedRates.refuelRate = (REFUEL_RATE_PER_DAY * dqRefuel) / state.refuelMultiplier;
@@ -205,33 +255,56 @@ function tickMoraleDecay(
 	isOrbiting: boolean,
 	rates: SimRates,
 ): void {
-	if (isOrbiting && ship.action.type === "shore-leave") {
+	if (!shipUsesCrewMorale(ship)) return;
+	ship.crew.deploymentLimit = resolveCrewDeploymentLimit(ship);
+	if (!isOrbiting && resolveOperationalProfile(ship)?.hibernation) {
+		ship.crew.hibernationDaysSaved = (ship.crew.hibernationDaysSaved ?? 0) + simDt;
+		return;
+	}
+	const station = ship.stationTarget ?? ship.hostPlanetName;
+	if (isOrbiting && ship.action.type === "shore-leave" && canGrantShoreLeave(station)) {
 		ship.crew.morale = Math.min(100, ship.crew.morale + rates.moraleRate * simDt);
 		ship.crew.lastShoreLeave = simTime;
 		ship.crew.leadershipDaysSaved = 0;
+		ship.crew.hibernationDaysSaved = 0;
+		if (!canService(station)) return;
 		// Repair crew works on hull during shore leave (capped at ceiling)
-		const ceiling = hullCeiling(getHullWearAge(ship), ship.maintenance.lastRefitAge);
+		const ceiling = getShipHullCeiling(ship);
 		ship.maintenance.hullIntegrity = Math.min(
 			ceiling,
 			ship.maintenance.hullIntegrity + rates.repairCrewRate * simDt,
 		);
-	} else if (isOrbiting && (ship.action.type === "overhaul" || ship.action.type === "major-refit")) {
+	} else if (
+		isOrbiting &&
+		canService(station) &&
+		(ship.action.type === "overhaul" || ship.action.type === "major-refit")
+	) {
 		// Crew recovers morale slowly during overhaul/refit ("working from home")
 		ship.crew.morale = Math.min(100, ship.crew.morale + rates.overhaulMoraleRate * simDt);
 		ship.crew.lastShoreLeave = simTime;
 		ship.crew.leadershipDaysSaved = 0;
+		ship.crew.hibernationDaysSaved = 0;
 	} else if (atColony) {
 		// Crew is at port -- deployment clock doesn't tick
 		ship.crew.lastShoreLeave = simTime;
 		ship.crew.leadershipDaysSaved = 0;
+		ship.crew.hibernationDaysSaved = 0;
 	} else {
-		const daysSinceLeave = Math.max(0, simTime - ship.crew.lastShoreLeave);
-		const leadership = resolveCommander(ship).skills.leadership;
-		const savedDays =
-			(ship.crew.leadershipDaysSaved ?? 0) + Math.min(simDt, daysSinceLeave) * leadership;
-		ship.crew.leadershipDaysSaved = savedDays;
-		ship.crew.morale = computeMorale(daysSinceLeave - savedDays, ship.crew.deploymentLimit);
+		tickCrewDeployment(ship, simDt, simTime);
 	}
+}
+
+function tickCrewDeployment(ship: ShipEntry, simDt: number, simTime: number): void {
+	const daysSinceLeave = getCrewDaysAway(ship, simTime);
+	const leadership = resolveCommander(ship).skills.leadership;
+	const savedDays =
+		(ship.crew.leadershipDaysSaved ?? 0) + Math.min(simDt, daysSinceLeave) * leadership;
+	ship.crew.leadershipDaysSaved = savedDays;
+	const endurance = resolveAssignedCaptain(ship)?.traits.includes("Hardened") ? 1.25 : 1;
+	ship.crew.morale = computeMorale(
+		(daysSinceLeave - savedDays) / endurance,
+		ship.crew.deploymentLimit,
+	);
 }
 
 function tickActionRecovery(
@@ -240,13 +313,18 @@ function tickActionRecovery(
 	isOrbiting: boolean,
 	rates: SimRates,
 ): void {
+	const station = ship.stationTarget ?? ship.hostPlanetName;
 	if (isOrbiting && ship.action.type === "refuel") {
 		const fuelPerFrame = rates.refuelRate * ship.fuelCapacityKg * simDt;
-		const deliveredFuel = consumeColonyFuel(ship.hostPlanetName, fuelPerFrame);
+		const deliveredFuel = consumeColonyFuel(station, fuelPerFrame);
 		ship.fuelKg = Math.min(ship.fuelCapacityKg, ship.fuelKg + deliveredFuel);
 	}
 
-	if (isOrbiting && (ship.action.type === "overhaul" || ship.action.type === "major-refit")) {
+	if (
+		isOrbiting &&
+		canService(station) &&
+		(ship.action.type === "overhaul" || ship.action.type === "major-refit")
+	) {
 		// Major refit targets 100%; overhaul targets projected ceiling (after 40% gap recovery)
 		let ceiling: number;
 		if (ship.action.type === "major-refit") {
@@ -255,13 +333,13 @@ function tickActionRecovery(
 			const gap = getHullWearAge(ship) - ship.maintenance.lastRefitAge;
 			const dq = getServiceQualityForShip(ship);
 			const projectedRefitAge = ship.maintenance.lastRefitAge + gap * OVERHAUL_CEILING_RECOVERY * dq;
-			ceiling = hullCeiling(getHullWearAge(ship), projectedRefitAge);
+			ceiling = getShipHullCeiling(ship, projectedRefitAge);
 		}
 		ship.maintenance.hullIntegrity = Math.min(
 			ceiling,
 			ship.maintenance.hullIntegrity + rates.repairRate * simDt,
 		);
-		const supplyDelivered = consumeColonySupplies(ship.hostPlanetName, rates.supplyRate * simDt);
+		const supplyDelivered = consumeColonySupplies(station, rates.supplyRate * simDt);
 		ship.maintenance.supplies = Math.min(
 			ship.maintenance.maxSupplies,
 			ship.maintenance.supplies + supplyDelivered,
@@ -293,11 +371,12 @@ function tickColonyServices(
 }
 
 function deliverColonyShuttle(ship: ShipEntry): void {
+	const station = ship.stationTarget ?? ship.hostPlanetName;
 	if (ship.action.type !== "refuel") {
 		const fuelNeeded = ship.fuelCapacityKg - ship.fuelKg;
 		if (fuelNeeded > 0) {
 			const fuelPerShuttle = Math.min(ship.fuelCapacityKg * 0.25, fuelNeeded);
-			const deliveredFuel = consumeColonyFuel(ship.hostPlanetName, fuelPerShuttle);
+			const deliveredFuel = consumeColonyFuel(station, fuelPerShuttle);
 			ship.fuelKg = Math.min(ship.fuelCapacityKg, ship.fuelKg + deliveredFuel);
 		}
 	}
@@ -305,7 +384,7 @@ function deliverColonyShuttle(ship: ShipEntry): void {
 		const supplyNeeded = ship.maintenance.maxSupplies - ship.maintenance.supplies;
 		if (supplyNeeded > 0) {
 			const supplyPerShuttle = Math.min(Math.ceil(ship.maintenance.maxSupplies * 0.25), supplyNeeded);
-			const deliveredSupplies = consumeColonySupplies(ship.hostPlanetName, supplyPerShuttle);
+			const deliveredSupplies = consumeColonySupplies(station, supplyPerShuttle);
 			ship.maintenance.supplies = Math.min(
 				ship.maintenance.maxSupplies,
 				ship.maintenance.supplies + deliveredSupplies,
@@ -315,13 +394,14 @@ function deliverColonyShuttle(ship: ShipEntry): void {
 }
 
 function deliverColonyFill(ship: ShipEntry): void {
+	const station = ship.stationTarget ?? ship.hostPlanetName;
 	if (ship.action.type !== "refuel") {
-		const deliveredFuel = consumeColonyFuel(ship.hostPlanetName, ship.fuelCapacityKg - ship.fuelKg);
+		const deliveredFuel = consumeColonyFuel(station, ship.fuelCapacityKg - ship.fuelKg);
 		ship.fuelKg = Math.min(ship.fuelCapacityKg, ship.fuelKg + deliveredFuel);
 	}
 	if (ship.action.type !== "overhaul" && ship.action.type !== "major-refit") {
 		const deliveredSupplies = consumeColonySupplies(
-			ship.hostPlanetName,
+			station,
 			ship.maintenance.maxSupplies - ship.maintenance.supplies,
 		);
 		ship.maintenance.supplies = Math.min(
@@ -341,81 +421,211 @@ function tickMaintenanceAge(ship: ShipEntry, simDt: number, atColony: boolean): 
 }
 
 function tickFuelConsumption(ship: ShipEntry, simDt: number, atColony: boolean): void {
-	if (atColony || (ship.action.type === "refuel" && ship.shipState !== "transferring")) return;
-
-	if (ship.shipState === "transferring" && ship.transferTimeDays > 0) {
-		// Engine burn: consume transferFuelTotal proportionally over transfer duration
+	if (ship.shipState === "orbiting") {
+		const use = getStationFuelUse(
+			ship,
+			simDt,
+			atColony || ship.action.type === "refuel",
+			ship.action.type !== null,
+		);
+		ship.fuelKg = fuelAfterStation(ship.fuelKg, use);
+	} else if (ship.transferTimeDays > 0) {
+		// Transfer budgets include both engine burn and any cryo boil-off.
 		const fuelPerDay = ship.transferFuelTotal / ship.transferTimeDays;
 		ship.fuelKg = Math.max(0, ship.fuelKg - fuelPerDay * simDt);
-	} else {
-		// Station-keeping: 0.1%/day active, 0.05%/day idle (life support + thrusters)
-		const rate = ship.action.type !== null ? 0.001 : 0.0005;
-		const plantBurn =
-			(resolveShipPhysics(ship).opBurnKgPerDay ?? 0) / Math.max(0.01, state.fuelBurnMultiplier);
-		ship.fuelKg = Math.max(0, ship.fuelKg - (rate * ship.fuelCapacityKg + plantBurn) * simDt);
 	}
 }
 
-function tickMalfunctionCheck(ship: ShipEntry, simDt: number): void {
+function malfunctionGuidance(hull: number): string {
+	if (hull <= 0) return "Ship destroyed";
+	if (hull < 25) return "Critical hull: service at the nearest port";
+	if (hull < 50) return "Severe damage: plan an overhaul";
+	return "Monitor hull and maintenance supplies";
+}
+
+function applyMalfunction(ship: ShipEntry, rng: () => number): void {
+	const exhausted = ship.maintenance.supplies <= 0;
+	const multiplier = resolveOperationalProfile(ship)?.malfDamageMultiplier ?? 1;
+	const armor =
+		ship.designStats?.armorHp ?? state.shipDesigns.get(ship.designId ?? "")?.armorHp ?? 0;
+	const rawDamage = Math.max(1, (exhausted ? 12 : 3 + Math.floor(rng() * 10)) * multiplier);
+	const damage = Math.min(
+		ship.maintenance.hullIntegrity,
+		rawDamage - Math.min(rawDamage - 1, armor / 10),
+	);
+	ship.maintenance.hullIntegrity -= damage;
+	ship.maintenance.supplies = Math.max(0, ship.maintenance.supplies - damage);
+	learnFromMalfunction(ship);
+	const hull = ship.maintenance.hullIntegrity;
+	const cause = exhausted ? "maintenance supply exhaustion" : "equipment failure";
+	addCoalescedNotification(
+		"malfunction",
+		`${ship.data.name}: ${cause}; ${damage.toFixed(1)} hull damage, ${hull.toFixed(1)}% hull. ${malfunctionGuidance(hull)}.`,
+		{
+			shipName: ship.data.name,
+			cause,
+			severity: hull < 25 ? "critical" : "warning",
+		},
+	);
+	if (hull <= 0) recordShipLoss(ship, cause);
+}
+
+function tickMalfunctionCheck(ship: ShipEntry, priorAge: number): void {
 	if (ship.shipState !== "transferring") return;
 
+	const profile = resolveOperationalProfile(ship);
+	const risk = (profile?.malfunctionMultiplier ?? 1) * (profile?.transitMalfunctionMultiplier ?? 1);
 	const checkIndex = Math.floor(ship.maintenance.age / MALFUNCTION_INTERVAL);
-	const prevCheckIndex = Math.floor((ship.maintenance.age - simDt) / MALFUNCTION_INTERVAL);
+	const prevCheckIndex = Math.floor(priorAge / MALFUNCTION_INTERVAL);
 	const commander = resolveCommander(ship);
+	const nameHash = ship.data.name.split("").reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 0);
 	// Fire once per 30-day interval crossed, even if multiple intervals skipped at high warp
 	let currentCheck = prevCheckIndex;
-	while (currentCheck < checkIndex) {
+	while (currentCheck < checkIndex && !ship.status) {
 		currentCheck++;
 		const intervalAge = currentCheck * MALFUNCTION_INTERVAL;
-		const nameHash = ship.data.name.split("").reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 0);
 		const rng = seededRandom((nameHash ^ Math.floor(intervalAge)) >>> 0);
 		const failChance = bathtubFailRate(
 			ship.maintenance.age,
 			ship.maintenance.hullIntegrity,
-			ship.crew.morale,
+			shipUsesCrewMorale(ship) ? ship.crew.morale : 50,
 			commander.experience,
 			commander.skills.engineering,
+			risk,
 		);
-		const roll = rng();
-		if (roll < failChance) {
-			const damage = ship.maintenance.supplies <= 0 ? 12 : 3 + Math.floor(rng() * 10);
-			ship.maintenance.hullIntegrity = Math.max(0, ship.maintenance.hullIntegrity - damage);
-			ship.maintenance.supplies = Math.max(0, ship.maintenance.supplies - damage);
-			learnFromMalfunction(ship);
-		}
+		if (rng() < failChance) applyMalfunction(ship, rng);
 	}
 }
 
 function tickRoutineMaintenance(ship: ShipEntry, simDt: number): void {
-	// Crew performs routine maintenance only while idle and orbiting
-	if (ship.shipState !== "orbiting" || ship.action.type !== null) return;
+	if (ship.shipState !== "orbiting") return;
+	const ceiling = getShipHullCeiling(ship);
+	if (ship.crew.count !== 0 && ship.action.type === null) {
+		const moraleFactor = shipUsesCrewMorale(ship) ? ship.crew.morale / 100 : 1;
+		ship.maintenance.hullIntegrity = Math.min(
+			ceiling,
+			ship.maintenance.hullIntegrity + ROUTINE_MAINT_RATE * moraleFactor * simDt,
+		);
+	}
+	tickNanomatrixRepair(ship, simDt, ceiling);
+}
 
-	const moraleFactor = ship.crew.morale / 100;
-	const ceiling = hullCeiling(getHullWearAge(ship), ship.maintenance.lastRefitAge);
-	ship.maintenance.hullIntegrity = Math.min(
-		ceiling,
-		ship.maintenance.hullIntegrity + ROUTINE_MAINT_RATE * moraleFactor * simDt,
+function tickNanomatrixRepair(ship: ShipEntry, simDt: number, ceiling: number): void {
+	const profile = resolveOperationalProfile(ship);
+	if (!profile?.selfRepairPctPerDay || !profile.hasRepairPower || ship.fuelKg <= 0) return;
+	const fuelPerDay =
+		Math.max(1, profile.reactorFuelKgPerDay) / Math.max(0.01, state.fuelBurnMultiplier);
+	const rate = (profile.selfRepairPctPerDay * state.depotQuality) / state.repairMultiplier;
+	const heal = Math.min(
+		ceiling - ship.maintenance.hullIntegrity,
+		rate * simDt,
+		(ship.fuelKg * rate) / fuelPerDay,
+	);
+	if (heal <= 0) return;
+	ship.maintenance.hullIntegrity += heal;
+	ship.fuelKg -= (heal * fuelPerDay) / rate;
+}
+
+function recordShipLoss(ship: ShipEntry, cause: string): void {
+	if (ship.status) return;
+	const name = ship.data.name;
+	const station = ship.stationTarget ?? ship.hostPlanetName;
+	const inTransit = ship.shipState === "transferring";
+	const location = inTransit
+		? `${ship.transferOrigin ?? station} → ${ship.transferTarget ?? "unknown destination"}`
+		: station;
+	const rescuePort =
+		!inTransit && (state.colonies.get(station)?.population ?? 0) > 0 ? station : null;
+	const roster = recordShipLossPersonnel(ship, location, rescuePort);
+	ship.status = inTransit ? "lost" : "derelict";
+	ship.shipState = "orbiting";
+	ship.maintenance.hullIntegrity = 0;
+	ship.transferTarget = null;
+	ship.transferOrigin = undefined;
+	ship.pendingTransfer = null;
+	ship.transferStartTime = 0;
+	ship.transferTimeDays = 0;
+	ship.transferDisplayStart = 0;
+	ship.transferDisplayDays = 0;
+	ship.transferFuelTotal = 0;
+	ship.transferAccelG = undefined;
+	ship.action = { type: null, commandId: null, startTime: 0, duration: 0, progress: 0 };
+	ship.immediateCommand = null;
+	ship.surveyPlan = null;
+	ship.missionTransferStepId = null;
+	ship.cargoTransfer = undefined;
+	const fleet = getShipFleet(ship);
+	if (fleet) removeFleetShip(fleet, name, true);
+	clearIntent(name);
+	state.lostShips.push({
+		id: ship.id,
+		shipName: name,
+		designId: ship.designId,
+		day: state.simTime.days,
+		location,
+		cause,
+		status: ship.status,
+		...roster,
+	});
+	addNotification(
+		"ship-destroyed",
+		`${name} ${inTransit ? "lost" : "derelict"} at ${location}: ${cause}. Commander: ${roster.captainName ?? "Acting crew"}.`,
+		{ shipName: name, cause, severity: "critical" },
 	);
 }
 
+/** An arrival/scan boundary can land partway through a large tick. Spend fuel and wear only until that boundary. */
+function shipTickDays(ship: ShipEntry, simDt: number, simTime: number): number {
+	const tickStart = simTime - simDt;
+	if (ship.shipState === "transferring" && ship.transferTimeDays > 0) {
+		const end = ship.transferStartTime + ship.transferTimeDays;
+		return Math.max(0, Math.min(simDt, end - tickStart));
+	}
+	if (ship.action.type === "survey-nearest" && ship.action.duration > 0) {
+		const end = ship.action.startTime + ship.action.duration;
+		return Math.max(0, Math.min(simDt, end - tickStart));
+	}
+	return simDt;
+}
+
 export function tickShipSimulation(ship: ShipEntry, simDt: number, simTime: number): void {
-	if (ship.maintenance.hullIntegrity <= 0) return;
+	if (ship.status) return;
+	if (ship.maintenance.hullIntegrity <= 0) {
+		recordShipLoss(ship, "hull failure");
+		return;
+	}
+	simDt = shipTickDays(ship, simDt, simTime);
+	if (simDt <= 0) return;
+	if (
+		ship.shipState === "transferring" &&
+		(ship.transferAccelG ?? 0) > resolveShipPhysics(ship).accelG
+	) {
+		ship.maintenance.sprintWearDays = (ship.maintenance.sprintWearDays ?? 0) + 0.6 * simDt;
+	}
 	const atColony = isAtColony(ship);
 	const isOrbiting = ship.shipState === "orbiting";
 	const rates = computeSimRates(ship);
 
 	tickMoraleDecay(ship, simDt, simTime, atColony, isOrbiting, rates);
 	tickActionRecovery(ship, simDt, isOrbiting, rates);
-	tickColonyServices(ship, simTime, simDt, atColony);
+	tickColonyServices(
+		ship,
+		simTime,
+		simDt,
+		isOrbiting && hasStockpile(ship.stationTarget ?? ship.hostPlanetName),
+	);
+	const priorAge = ship.maintenance.age;
 	tickMaintenanceAge(ship, simDt, atColony);
 	tickFuelConsumption(ship, simDt, atColony);
-	tickMalfunctionCheck(ship, simDt);
+	tickMalfunctionCheck(ship, priorAge);
 	if (ship.maintenance.hullIntegrity > 0) tickRoutineMaintenance(ship, simDt);
 }
 
 // --- Fleet refueling ---
 const FLEET_FUEL_THRESHOLD = 50; // ships below this % are candidates
-const TANKER_TRANSFER_RATE_PER_DAY = 10_000; // kg/day ship-to-ship
+export function tankerTransferRate(ship: ShipEntry): number {
+	return 10_000 * (resolveOperationalProfile(ship)?.replenishmentMultiplier ?? 1);
+}
 const TANKER_RESERVE_FLOOR = 0.15; // keep 15% for return trip
 const TANKER_TRIP_FACTOR = 2.5; // outbound, return and safety margin
 
@@ -442,10 +652,11 @@ export function tankerRoundTripFuel(
 		distKm,
 		{
 			...physics,
+			accelG: burnAcceleration(physics.accelG, tanker.burnMode),
 			fuelCapacityKg: tanker.fuelCapacityKg,
-			fuelKg: legBudgetKg,
 		},
 		state.fuelBurnMultiplier,
+		legBudgetKg,
 	);
 	return leg ? leg.totalFuelKg * TANKER_TRIP_FACTOR : Infinity;
 }
@@ -474,7 +685,8 @@ export function isRefuelCandidate(
 	claimed: Set<string>,
 ): entry is ShipEntry & BodyEntry {
 	if (!isShipEntry(entry)) return false;
-	if (entry.data.name === tankerName) return false;
+	if (entry.data.name === tankerName || entry.status || entry.maintenance.hullIntegrity <= 0)
+		return false;
 	if (entry.shipState === "transferring") return false;
 	if (claimed.has(entry.data.name)) return false;
 	const fuelPct = (entry.fuelKg / entry.fuelCapacityKg) * 100;
@@ -518,25 +730,34 @@ export function selectNextRefuelTarget(tanker: ShipEntry): Result<string> {
 	return result;
 }
 
+function tankerDeliveryReserve(ship: ShipEntry): number {
+	const floor = ship.fuelCapacityKg * TANKER_RESERVE_FLOOR;
+	const [port] = getNearestColonyForShip(ship);
+	if (!port || port.data.name === (ship.stationTarget ?? ship.hostPlanetName)) return floor;
+	const returnLeg = estimateShipLeg(ship, port, undefined, ship.fuelCapacityKg - floor);
+	return floor + (returnLeg?.totalFuelKg ?? Infinity);
+}
+
 export function tickTankerTransfer(ship: ShipEntry, simDt: number): boolean {
 	const [target, targetFound] = findShip(ship.action.target ?? undefined);
 	if (
 		!targetFound ||
-		target.hostPlanetName !== ship.hostPlanetName ||
+		target.status ||
+		target.maintenance.hullIntegrity <= 0 ||
+		(target.stationTarget ?? target.hostPlanetName) !== (ship.stationTarget ?? ship.hostPlanetName) ||
 		target.shipState !== "orbiting"
 	) {
 		return true; // abort -- target moved or departed
 	}
 
-	const reserveFloor = ship.fuelCapacityKg * TANKER_RESERVE_FLOOR;
-	const available = Math.max(0, ship.fuelKg - reserveFloor);
+	const available = Math.max(0, ship.fuelKg - tankerDeliveryReserve(ship));
 	const targetDeficit = target.fuelCapacityKg - target.fuelKg;
 
 	if (available <= 0 || targetDeficit <= 0) {
 		return true; // done -- tanker dry or target full
 	}
 
-	const transferAmount = Math.min(available, targetDeficit, TANKER_TRANSFER_RATE_PER_DAY * simDt);
+	const transferAmount = Math.min(available, targetDeficit, tankerTransferRate(ship) * simDt);
 	ship.fuelKg -= transferAmount;
 	target.fuelKg += transferAmount;
 	return false;
@@ -666,6 +887,7 @@ export function addCommand(ship: ShipEntry, entry: CommandEntry): void {
 }
 
 export function setImmediateCommand(ship: ShipEntry, command: CommandType, target?: string): void {
+	if (ship.status || ship.maintenance.hullIntegrity <= 0) return;
 	ship.immediateCommand = {
 		id: `imm-${++state.idCounters.command}`,
 		command,

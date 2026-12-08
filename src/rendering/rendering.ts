@@ -478,7 +478,8 @@ function recordTrailSample(entry: BodyEntry, simDt: number, camDist: number): vo
 /** Dispatch position update to the correct handler for ships, comets, and regular bodies. */
 function dispatchPosition(entry: BodyEntry, simDt: number, moonScale: number): void {
 	if (isShipEntry(entry)) {
-		if (entry.shipState === "orbiting") updateOrbitingShip(entry, simDt);
+		if (entry.status === "lost") return;
+		if (entry.shipState === "orbiting") updateOrbitingShip(entry, entry.status ? 0 : simDt);
 		else if (entry.shipState === "transferring") updateTransferringShip(entry, simDt);
 		if (entry.tailLine) entry.tailLine.visible = false;
 	} else if (isCometEntry(entry)) {

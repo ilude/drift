@@ -1,7 +1,8 @@
 import type { ShipDesignDraft } from "../core/designs";
-import { isCommercialDrive } from "../data/components";
+import { isBridge, isCommercialDrive } from "../data/components";
+import { getResourceDef } from "../data/resources";
 import { STARTER_ENGINE } from "../data/ship-designs";
-import { applyComponentFix, formatMass } from "../math/ship-design-calc";
+import { applyComponentFix, type DesignFix, formatMass } from "../math/ship-design-calc";
 import { AU_TO_KM, G_ACCEL } from "../math/ship-physics";
 import type { DesignerActionResult, DesignerPreview, DesignerSnapshot } from "./design-viewer";
 
@@ -36,7 +37,9 @@ button:disabled { opacity: .45; cursor: default; }
 label.field { display: grid; gap: .2rem; margin-bottom: .4rem; }
 .muted, small { color: #afc1b9; }
 .part { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .5rem; border-top: 1px solid #34434a; padding: .4rem 0; }
-.part small { display: block; }
+.part small, #hull-materials small { display: block; }
+#hull-materials button { text-align: left; }
+.part .traits { margin-top: .2rem; }
 .part button { min-width: 2rem; }
 .part output { min-width: 1.4rem; text-align: center; }
 .badge { padding: .12rem .38rem; border-radius: .3rem; background: #263841; font-size: .8rem; }
@@ -84,10 +87,12 @@ ul { padding-left: 1.25rem; margin: .3rem 0; }
       <small>Drives use electrical power in transit; the survey suite uses it on station.</small>
       <details id="locked-drives"><summary>Locked drive tiers</summary><div id="locked-drive-list"></div></details>
     </div>
+    <div class="card"><h3>Hull Material</h3><div class="fields" id="hull-materials"></div></div>
     <div id="components"></div>
   </section>
   <section class="pane" aria-labelledby="check-title">
-    <h2 id="check-title">Live Mission Check</h2>
+    <h2 id="check-title">Mission Report</h2>
+    <div class="card"><h3>Endurance &amp; Risk</h3><div id="endurance"></div><div id="minerals"></div></div>
     <div class="card">
       <h3>Route Check</h3>
       <div class="fields">
@@ -147,6 +152,8 @@ const GROUPS = [
 			["bridge", "Bridge"],
 			["reactor", "Reactor"],
 			["crew-quarters", "Quarters"],
+			["life-support", "Life Support"],
+			["computing", "Computing & AI"],
 		],
 	},
 	{
@@ -156,6 +163,8 @@ const GROUPS = [
 			["cargo-bay", "Cargo"],
 			["fuel-tank", "Fuel Tanks"],
 			["maintenance-bay", "Maintenance"],
+			["armor", "Shielding"],
+			["logistics", "Logistics"],
 		],
 	},
 ];
@@ -183,12 +192,69 @@ function messages(items: readonly string[], empty: string): string {
 
 function unitCapability(part: Part): string {
 	if (part.powerMW) return `${part.fuelKgPerDay} kg fuel/day`;
-	if (part.surveyLevel) return `${DEPTH[part.surveyLevel]} · ${part.surveySpeed}× speed`;
+	if (part.surveyLevel)
+		return `${DEPTH[part.surveyLevel]} · ${part.sensorSpeedBonus ?? part.surveySpeed}× speed`;
 	if (part.crewCapacity) return `${part.crewCapacity} berths`;
 	if (part.cargoCapacityKg) return `${formatMass(part.cargoCapacityKg)} cargo`;
 	if (part.fuelCapacityKg) return `${formatMass(part.fuelCapacityKg)} fuel`;
 	if (part.suppliesCapacity) return `${part.suppliesCapacity} supplies`;
-	return "Command and control";
+	return part.transitDrawMW ? `+${part.transitDrawMW} MW in transit` : "";
+}
+
+function traitLabel(value: number | undefined, label: string): string | null {
+	return value !== undefined && value !== 1 ? `${value}× ${label}` : null;
+}
+
+function traitChips(part: Part): string {
+	const minerals = Object.keys(part.materials ?? {}).map((id) => getResourceDef(id)?.name ?? id);
+	const traits = [
+		minerals.length ? `Needs ${minerals.join(" + ")}` : null,
+		part.crewGCap ? `${part.crewGCap.toFixed(2)}g cap` : null,
+		part.deploymentDays ? `${part.deploymentDays}d deployment` : null,
+		part.crewRequired === 0 && (isBridge(part) || part.category === "reactor") ? "0-crew" : null,
+		...specialTraits(part),
+		traitLabel(part.wearMultiplier, "wear"),
+		traitLabel(part.malfunctionMultiplier, "risk"),
+		traitLabel(part.malfDamageMultiplier, "damage"),
+		traitLabel(part.transitMalfunctionMultiplier, "transit risk"),
+	];
+	return traits
+		.filter(Boolean)
+		.slice(0, 3)
+		.map((trait) => `<span class="badge">${escapeHTML(trait)}</span>`)
+		.join("");
+}
+
+function specialTraits(part: Part): (string | null)[] {
+	return [
+		part.neuralCopilot ? "Doubles survey skill" : null,
+		part.hibernation ? "Hibernates in transit" : null,
+		part.selfRepairPctPerDay ? "Self-repair" : null,
+		part.boilOffPctPerDay ? `${part.boilOffPctPerDay}%/day boil-off` : null,
+		part.armorHp ? `${part.armorHp} armor` : null,
+		(part.armorHp ?? 0) >= 30 ? "Radiation shielding" : null,
+		part.navFuelBonus ? `−${part.navFuelBonus * 100}% leg fuel` : null,
+		traitLabel(part.replenishmentMultiplier, "replenishment"),
+		traitLabel(part.crewMultiplier, "non-bridge crew"),
+	];
+}
+
+function hullCards(
+	materials: DesignerSnapshot["hullMaterials"],
+	active: ShipDesignDraft["hullMaterial"],
+): string {
+	return materials
+		.map((hull) => {
+			const minerals = Object.keys(hull.materials)
+				.map((id) => getResourceDef(id)?.name ?? id)
+				.join(" + ");
+			const tradeoff = `${hull.massMultiplier.toFixed(2)}× structure · ${(hull.wearMultiplier ?? 1).toFixed(2)}× wear · ${minerals}`;
+			const extra = hull.bpMultiplier !== 1 ? "<small>−25% system MW · +50% BP</small>" : "";
+			const lock = hull.locked ? `<small>Requires ${escapeHTML(hull.research?.name)}</small>` : "";
+			return `<button type="button" data-material="${hull.id}" aria-pressed="${hull.id === (active ?? "steel")}" ${hull.locked ? "disabled" : ""}>
+			<strong>${escapeHTML(hull.name)}</strong><small>${escapeHTML(tradeoff)}</small>${extra}${lock}</button>`;
+		})
+		.join("");
 }
 
 function partRow(part: Part): string {
@@ -201,7 +267,7 @@ function partRow(part: Part): string {
 		: `<div class="row"><button data-step="-1" type="button" aria-label="Remove ${escapeHTML(part.name)}">−</button><output>0</output><button data-step="1" type="button" aria-label="Add ${escapeHTML(part.name)}">+</button></div>`;
 	return `<div class="part${part.locked ? " muted" : ""}" data-part="${escapeHTML(part.id)}">
 		<div><strong>${escapeHTML(part.name)}</strong><small>${formatMass(part.massKg)} · ${power} MW · ${part.crewRequired} crew · ${escapeHTML(unitCapability(part))}</small>
-		<small>${escapeHTML(part.locked ? lock : part.description)}</small></div>${controls}</div>`;
+		<small>${escapeHTML(part.locked ? lock : part.description)}</small><div class="row traits">${traitChips(part)}</div></div>${controls}</div>`;
 }
 
 function renderLockedDrives(tiers: DesignerSnapshot["lockedTiers"]): string {
@@ -259,6 +325,26 @@ function capabilities(stats: DesignerPreview["stats"]): string {
 	]);
 }
 
+function enduranceReport(report: DesignerPreview): string {
+	const p = report.stats?.operationalProfile;
+	if (!p) return "<small>Select a valid engine to see endurance.</small>";
+	const risk = p.malfunctionMultiplier * p.transitMalfunctionMultiplier;
+	const riskLabel = risk < 0.9 ? "Low" : risk > 1.2 ? "High" : "Med";
+	const wear = p.wearMultiplier < 0.9 ? "Durable" : p.wearMultiplier > 1.2 ? "Fast" : "Standard";
+	const crew =
+		p.effectiveCrewGCap === null
+			? "Unmanned · No G-cap"
+			: `Deployment ${report.deploymentDays}d · G-Cap ${p.effectiveCrewGCap.toFixed(2)}g`;
+	return `<p>${crew} · Malfunction Risk: ${riskLabel} · Wear: ${wear}</p>`;
+}
+
+function mineralReport(problem: DesignerPreview["mineralBottleneck"]): string {
+	if (!problem)
+		return "<small><strong>Frontier Mineral Shortfall:</strong> None for this draft at the selected yard.</small>";
+	const fix = problem.fix ? '<button type="button">Swap to domestic alternative</button>' : "";
+	return `<p class="warning"><strong>Frontier Mineral Shortfall:</strong> ${escapeHTML(problem.minerals.join(", "))}</p>${fix}`;
+}
+
 function eta(days: number): string {
 	return `${NUMBER.format(days)} d`;
 }
@@ -293,10 +379,16 @@ function yardReport(queue: YardReport | null): string {
 					? "Now"
 					: `in ${eta(queue.startDays)}`,
 		],
-		["Projected finish", queue.finishDays === null ? "Blocked" : `in ${eta(queue.finishDays)}`],
+		[
+			"Projected finish",
+			queue.finishDays === null ? "Not yet estimable" : `in ${eta(queue.finishDays)}`,
+		],
+		...(queue.bottleneck ? [["Mineral flow", queue.bottleneck] as [string, string]] : []),
 		...queue.materials.map(({ id, required, shortfall }): [string, string] => [
 			id,
-			shortfall ? `${required} (${shortfall} short)` : String(required),
+			shortfall
+				? `${NUMBER.format(required)} (${NUMBER.format(shortfall)} short)`
+				: NUMBER.format(required),
 		]),
 	]);
 }
@@ -417,6 +509,7 @@ export function mountDesignBuilder(popup: Window): void {
 	}
 
 	function updateHeader(): void {
+		if (snap) setHTML("hull-materials", hullCards(snap.hullMaterials, draft?.hullMaterial));
 		const parent = snap?.shipDesigns.find((design) => design.id === parentId);
 		get("revision-status").textContent = parent
 			? `Revising ${parent.name} v${parent.revision}. Saving creates a new revision.`
@@ -539,6 +632,8 @@ export function mountDesignBuilder(popup: Window): void {
 		report = next;
 		get("engine-summary").textContent = engineSummary(next.engine);
 		setHTML("capabilities", capabilities(next.stats));
+		setHTML("endurance", enduranceReport(next));
+		setHTML("minerals", mineralReport(next.mineralBottleneck));
 		const tanker = draft?.role === "tanker";
 		const route = next.routeCheck;
 		setHTML(
@@ -635,6 +730,7 @@ export function mountDesignBuilder(popup: Window): void {
 						engineCount: design.engineCount,
 						engineDesignId: design.engineDesignId,
 						components: design.components,
+						hullMaterial: design.hullMaterial,
 					},
 					design.id,
 				);
@@ -666,26 +762,41 @@ export function mountDesignBuilder(popup: Window): void {
 			...(count > 0 ? [{ componentId: id, count }] : []),
 		]);
 	});
-	onClick("blocks", (target) => {
-		const fix = report?.issues[Number(target.dataset.fix)]?.fix;
+	function setHullMaterial(material: ShipDesignDraft["hullMaterial"]): void {
+		if (!draft) return;
+		draft = { ...draft, hullMaterial: material };
+		editFields();
+	}
+
+	function applyFix(fix: DesignFix | undefined): void {
 		if (!draft || !fix) return;
 		switch (fix.field) {
 			case "components":
 				editParts(applyComponentFix(draft.components, fix));
+				break;
+			case "hullMaterial":
+				setHullMaterial(fix.value);
 				break;
 			case "engineCount":
 				input("engine-count").value = String(fix.value);
 				editFields();
 				break;
 			case "engineDesignId":
+			case "engineSpec":
 				select("engine").value = "";
-				updateTuning(STARTER_ENGINE);
+				updateTuning(fix.field === "engineSpec" ? fix.value : STARTER_ENGINE);
 				editFields();
 				break;
 			case "name":
 				input("design-name").focus();
 				break;
 		}
+	}
+	onClick("blocks", (target) => applyFix(report?.issues[Number(target.dataset.fix)]?.fix));
+	onClick("minerals", () => applyFix(report?.mineralBottleneck?.fix));
+	onClick("hull-materials", (target) => {
+		const material = snap?.hullMaterials.find((hull) => hull.id === target.dataset.material);
+		if (material && !material.locked) setHullMaterial(material.id);
 	});
 	input("show-archived").addEventListener("change", renderLibrary);
 	for (const id of ["design-name", "engine-count"]) input(id).addEventListener("input", editFields);

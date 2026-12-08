@@ -9,10 +9,12 @@ import {
 	seedStartingColonies,
 	tickColony,
 } from "../core/colonies";
+import { getColonyDailySupplyDrain } from "../core/colony-economy";
 import { rebuildEntityMaps } from "../core/entities";
 import { GameClock } from "../core/game-clock";
 import { GOVERNOR_REVIEW_DAYS, governorDecide, previewGovernorDecision } from "../core/governor";
 import { assignAdministrator } from "../core/personnel";
+import { describeGovernorSiteImpact, getColonyEnvironment } from "../core/site-profiles";
 import { state } from "../core/state";
 import { getSolSystem } from "../data/sol-data";
 import type { PlanetEntry } from "../types";
@@ -37,6 +39,41 @@ function earthGovernor() {
 }
 
 describe("Colony governors", () => {
+	it("halves environmental surcharge at high skill without discounting the underlying cost", () => {
+		const { colony: earth, governor } = earthGovernor();
+		const venusData = getSolSystem().bodies.find(({ name }) => name === "Venus");
+		if (!venusData) throw new Error("Missing Venus");
+		const venus: PlanetEntry = {
+			...(state.bodyMeshes[0] as PlanetEntry),
+			data: venusData,
+			mesh: {} as PlanetEntry["mesh"],
+		};
+		state.bodyMeshes.push(venus);
+		rebuildEntityMaps();
+		const colony = {
+			...structuredClone(earth),
+			bodyName: "Venus",
+			population: 350_000,
+			habitability: 0.7,
+		};
+		colony.installations.school = 0;
+		state.colonies.set("Venus", colony);
+		const dailyDrain = () =>
+			getColonyDailySupplyDrain(colony, state.supplyMultiplier, getColonyEnvironment(colony));
+		const before = addConstructionProject("Venus", "mine", 1, 20);
+		expect(before?.totalBp).toBe(120);
+		expect(dailyDrain()).toBeCloseTo(1000);
+		governor.colonyBodyName = "Venus";
+		governor.skills = { construction: 0.5, logistics: 0.25, science: 0 };
+		expect(describeGovernorSiteImpact(colony, governor)).toContain("upkeep 2× → 1.5× (-250/d)");
+		expect(assignAdministrator("Venus", governor.id)).toBe(true);
+		expect(dailyDrain()).toBeCloseTo(750);
+		expect(addConstructionProject("Venus", "mine", 1, 20)?.totalBp).toBe(100);
+		expect(before?.totalBp).toBe(120);
+		expect(
+			getColonyDailySupplyDrain({ ...colony, population: 0 }, 1, getColonyEnvironment(colony)),
+		).toBe(0);
+	});
 	it("requires a vacant local appointment and bounds passive bonuses even with automation off", () => {
 		const { colony, governor } = earthGovernor();
 		governor.skills = { construction: 0.9, logistics: 0.1, science: 0.5 };

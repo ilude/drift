@@ -1,5 +1,7 @@
 // Ship design interfaces — pure data shapes, no logic, no state.
 
+import type { HullMaterialId } from "./components";
+
 export interface EngineDesign {
 	id: string;
 	name: string;
@@ -22,7 +24,30 @@ export interface ShipDesignComponent {
 
 export type DesignRole = "surveyor" | "freighter" | "tanker" | "custom";
 
+export interface OperationalProfile {
+	readonly wearMultiplier: number;
+	readonly malfunctionMultiplier: number;
+	readonly transitMalfunctionMultiplier: number;
+	readonly malfDamageMultiplier: number;
+	readonly deploymentDays: number;
+	/** Null means unmanned and uncapped; safe to round-trip through JSON. */
+	readonly effectiveCrewGCap: number | null;
+	readonly boilOffPctPerDay: number;
+	readonly selfRepairPctPerDay: number;
+	readonly navFuelBonus: number;
+	readonly surveyLevel: number;
+	readonly sensorSpeedBonus: number;
+	readonly neuralCopilot: boolean;
+	readonly positronicBridge: boolean;
+	readonly autonomousCore: boolean;
+	readonly hibernation: boolean;
+	readonly reactorFuelKgPerDay: number;
+	readonly hasRepairPower: boolean;
+	readonly replenishmentMultiplier: number;
+}
+
 export interface ShipDesign extends Readonly<ShipStats> {
+	readonly hullMaterial?: HullMaterialId;
 	readonly role?: DesignRole;
 	readonly id: string;
 	readonly name: string;
@@ -74,6 +99,7 @@ export const STARTER_HULLS: readonly {
 ];
 
 export interface ShipStats {
+	readonly operationalProfile?: OperationalProfile;
 	dryMassKg: number;
 	fuelCapacityKg: number;
 	cargoCapacityKg: number;

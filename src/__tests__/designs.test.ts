@@ -43,6 +43,29 @@ beforeEach(() => {
 });
 
 describe("authoritative design actions", () => {
+	it.each([
+		"ion-drive",
+		"icf-drive",
+	])("suggests a domestic drive for a frontier-limited %s draft", (tierId) => {
+		const base = validDraft();
+		state.researchedTechs = new Set(RESEARCH_DEFS.map(({ id }) => id));
+		const draft = {
+			...base,
+			engineSpec: { tierId, sizeHS: 10, powerPct: 50 },
+		};
+		const report = previewShipDesign(draft, undefined, undefined, {});
+		const fix = report.mineralBottleneck?.fix;
+		expect(fix).toEqual({
+			field: "engineSpec",
+			value: { tierId: "conventional", sizeHS: 10, powerPct: 50 },
+		});
+		if (fix?.field !== "engineSpec") throw new Error("No domestic drive suggestion");
+		expect(
+			previewShipDesign({ ...draft, engineSpec: fix.value }, undefined, undefined, {})
+				.mineralBottleneck,
+		).toBeNull();
+	});
+
 	it("computes the same stats for preview and committed designs", () => {
 		const base = validDraft();
 		fc.assert(
@@ -163,7 +186,12 @@ describe("authoritative design actions", () => {
 		margin,
 		severity,
 	}) => {
-		const draft = { ...validDraft(), engineSpec: { tierId: "conventional", powerPct, sizeHS } };
+		const base = validDraft();
+		const draft = {
+			...base,
+			components: [...base.components, { componentId: "fuel-small", count: 1 }],
+			engineSpec: { tierId: "conventional", powerPct, sizeHS },
+		};
 		const report = previewShipDesign(draft);
 		expect(report.stats).toMatchObject({
 			powerSupplyMW: 8,
@@ -182,15 +210,20 @@ describe("authoritative design actions", () => {
 		const base = validDraft();
 		const draft = {
 			...base,
-			components: [...base.components, { componentId: "sensor-deep", count: 2 }],
+			components: [
+				...base.components.map((slot) =>
+					slot.componentId === "crew-small" ? { ...slot, componentId: "crew-standard" } : slot,
+				),
+				{ componentId: "sensor-deep", count: 2 },
+			],
 		};
 		const report = previewShipDesign(draft);
 		expect(report.stats).toMatchObject({
-			transitDrawMW: 4.25,
-			surveyDrawMW: 11.75,
-			requiredPowerMW: 11.75,
-			transitMarginMW: 3.75,
-			surveyMarginMW: -3.75,
+			transitDrawMW: 4.5,
+			surveyDrawMW: 12,
+			requiredPowerMW: 12,
+			transitMarginMW: 3.5,
+			surveyMarginMW: -4,
 		});
 		const { fix } = report.issues.find((issue) => issue.code === "survey-power") ?? {};
 		expect(createShipDesign(draft).ok).toBe(false);
