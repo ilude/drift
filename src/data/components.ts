@@ -4,12 +4,10 @@
 export interface EnginePowerOption {
 	readonly label: string;
 	readonly powerPct: number;
-	readonly fuelMod: number;
 }
 
 export interface EngineSizeOption {
 	readonly sizeHS: number;
-	readonly label: string;
 	readonly fuelReductionPct: number;
 }
 
@@ -24,34 +22,19 @@ export interface EngineTierDef {
 	readonly sizeOptions: readonly EngineSizeOption[];
 }
 
+export function isCommercialDrive(powerPct: number, sizeHS: number): boolean {
+	return sizeHS >= 25 && powerPct <= 50;
+}
+
 const STANDARD_POWER_OPTIONS: readonly EnginePowerOption[] = [
-	{ label: "10% Power, 0.003 Fuel", powerPct: 10, fuelMod: 0.003 },
-	{ label: "20% Power, 0.018 Fuel", powerPct: 20, fuelMod: 0.018 },
-	{ label: "30% Power, 0.049 Fuel", powerPct: 30, fuelMod: 0.049 },
-	{ label: "40% Power, 0.101 Fuel", powerPct: 40, fuelMod: 0.101 },
-	{ label: "50% Power, 0.177 Fuel", powerPct: 50, fuelMod: 0.177 },
-	{ label: "60% Power, 0.279 Fuel", powerPct: 60, fuelMod: 0.279 },
-	{ label: "70% Power, 0.410 Fuel", powerPct: 70, fuelMod: 0.41 },
-	{ label: "80% Power, 0.572 Fuel", powerPct: 80, fuelMod: 0.572 },
-	{ label: "90% Power, 0.769 Fuel", powerPct: 90, fuelMod: 0.769 },
-	{ label: "100% Power, 1.000 Fuel", powerPct: 100, fuelMod: 1.0 },
-	{ label: "125% Power, 1.747 Fuel", powerPct: 125, fuelMod: 1.747 },
-	{ label: "150% Power, 2.756 Fuel", powerPct: 150, fuelMod: 2.756 },
-];
+	10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 150,
+].map((powerPct) => ({ powerPct, label: `${powerPct}%` }));
 
-const STANDARD_SIZE_OPTIONS: readonly EngineSizeOption[] = [
-	{ sizeHS: 1, label: "1 HS (50 tons)", fuelReductionPct: 1 },
-	{ sizeHS: 5, label: "5 HS (250 tons)", fuelReductionPct: 5 },
-	{ sizeHS: 10, label: "10 HS (500 tons)", fuelReductionPct: 10 },
-	{ sizeHS: 15, label: "15 HS (750 tons)", fuelReductionPct: 15 },
-	{ sizeHS: 20, label: "20 HS (1,000 tons)", fuelReductionPct: 20 },
-	{ sizeHS: 25, label: "25 HS (1,250 tons)", fuelReductionPct: 25 },
-	{ sizeHS: 30, label: "30 HS (1,500 tons)", fuelReductionPct: 30 },
-	{ sizeHS: 40, label: "40 HS (2,000 tons)", fuelReductionPct: 40 },
-	{ sizeHS: 50, label: "50 HS (2,500 tons)", fuelReductionPct: 50 },
-];
+const STANDARD_SIZE_OPTIONS: readonly EngineSizeOption[] = [1, 5, 10, 15, 20, 25, 30, 40, 50].map(
+	(sizeHS) => ({ sizeHS, fuelReductionPct: sizeHS }),
+);
 
-const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
+export const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 	{
 		id: "conventional",
 		name: "Nuclear Thermal Engine",
@@ -186,6 +169,7 @@ const ENGINE_TIER_DEFS: readonly EngineTierDef[] = [
 
 export type ComponentCategory =
 	| "bridge"
+	| "reactor"
 	| "crew-quarters"
 	| "fuel-tank"
 	| "cargo-bay"
@@ -203,8 +187,13 @@ export interface ComponentDef {
 	readonly fuelCapacityKg?: number;
 	readonly cargoCapacityKg?: number;
 	readonly crewCapacity?: number;
+	readonly crewRequired: number;
+	readonly powerDrawMW: number;
+	readonly powerMW?: number;
+	readonly fuelKgPerDay?: number;
 	readonly suppliesCapacity?: number;
-	readonly sensorBonus?: number;
+	readonly surveyLevel?: number;
+	readonly surveySpeed?: number;
 	readonly armorHp?: number;
 }
 
@@ -212,6 +201,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	// Bridge
 	{
 		id: "bridge-standard",
+		crewRequired: 10,
+		powerDrawMW: 1,
 		name: "Standard Bridge",
 		category: "bridge",
 		massKg: 500,
@@ -219,9 +210,49 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		prerequisiteTech: null,
 	},
 
+	// Power plants
+	{
+		id: "reactor-fission",
+		name: "Baseline Fission Reactor",
+		category: "reactor",
+		massKg: 900,
+		crewRequired: 2,
+		powerDrawMW: 0,
+		powerMW: 8,
+		fuelKgPerDay: 4,
+		prerequisiteTech: null,
+		description: "Reliable starter plant for light ships.",
+	},
+	{
+		id: "reactor-compact",
+		name: "Compact Fission Reactor",
+		category: "reactor",
+		massKg: 700,
+		crewRequired: 2,
+		powerDrawMW: 0,
+		powerMW: 16,
+		fuelKgPerDay: 2,
+		prerequisiteTech: "compact-fission",
+		description: "More electrical output in less space, with lower fuel burn.",
+	},
+	{
+		id: "reactor-fusion",
+		name: "Fusion Power Plant",
+		category: "reactor",
+		massKg: 1_400,
+		crewRequired: 4,
+		powerDrawMW: 0,
+		powerMW: 64,
+		fuelKgPerDay: 5,
+		prerequisiteTech: "fusion-power",
+		description: "High-output plant for fast drives and power-hungry suites.",
+	},
+
 	// Crew Quarters
 	{
 		id: "crew-small",
+		crewRequired: 0,
+		powerDrawMW: 0.5,
 		name: "Small Crew Quarters",
 		category: "crew-quarters",
 		massKg: 1_000,
@@ -231,6 +262,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "crew-standard",
+		crewRequired: 0,
+		powerDrawMW: 0.75,
 		name: "Standard Crew Quarters",
 		category: "crew-quarters",
 		massKg: 2_000,
@@ -240,6 +273,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "crew-large",
+		crewRequired: 0,
+		powerDrawMW: 1.25,
 		name: "Large Crew Quarters",
 		category: "crew-quarters",
 		massKg: 4_000,
@@ -251,6 +286,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	// Fuel Tanks
 	{
 		id: "fuel-small",
+		crewRequired: 0,
+		powerDrawMW: 0.25,
 		name: "Small Fuel Tank",
 		category: "fuel-tank",
 		massKg: 500,
@@ -260,6 +297,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "fuel-standard",
+		crewRequired: 0,
+		powerDrawMW: 0.25,
 		name: "Standard Fuel Tank",
 		category: "fuel-tank",
 		massKg: 1_000,
@@ -269,6 +308,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "fuel-large",
+		crewRequired: 0,
+		powerDrawMW: 0.5,
 		name: "Large Fuel Tank",
 		category: "fuel-tank",
 		massKg: 2_000,
@@ -278,6 +319,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "fuel-massive",
+		crewRequired: 0,
+		powerDrawMW: 0.5,
 		name: "Massive Fuel Tank",
 		category: "fuel-tank",
 		massKg: 3_500,
@@ -289,6 +332,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	// Cargo Bays
 	{
 		id: "cargo-small",
+		crewRequired: 1,
+		powerDrawMW: 0.25,
 		name: "Small Cargo Bay",
 		category: "cargo-bay",
 		massKg: 500,
@@ -298,6 +343,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "cargo-standard",
+		crewRequired: 2,
+		powerDrawMW: 0.5,
 		name: "Standard Cargo Bay",
 		category: "cargo-bay",
 		massKg: 1_000,
@@ -307,6 +354,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "cargo-large",
+		crewRequired: 3,
+		powerDrawMW: 0.75,
 		name: "Large Cargo Bay",
 		category: "cargo-bay",
 		massKg: 2_000,
@@ -318,6 +367,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	// Maintenance Bays
 	{
 		id: "maint-basic",
+		crewRequired: 4,
+		powerDrawMW: 0.75,
 		name: "Basic Maintenance Bay",
 		category: "maintenance-bay",
 		massKg: 800,
@@ -327,6 +378,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "maint-advanced",
+		crewRequired: 5,
+		powerDrawMW: 1.25,
 		name: "Advanced Maintenance Bay",
 		category: "maintenance-bay",
 		massKg: 1_500,
@@ -336,6 +389,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "maint-full",
+		crewRequired: 6,
+		powerDrawMW: 2,
 		name: "Full Maintenance Bay",
 		category: "maintenance-bay",
 		massKg: 3_000,
@@ -347,35 +402,46 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	// Sensor Suites
 	{
 		id: "sensor-basic",
+		crewRequired: 2,
+		powerDrawMW: 2,
 		name: "Basic Survey Sensor",
 		category: "sensor-suite",
 		massKg: 300,
 		description: "Standard-resolution active and passive sensors for surface surveys.",
 		prerequisiteTech: null,
-		sensorBonus: 1.0,
+		surveyLevel: 1,
+		surveySpeed: 1,
 	},
 	{
 		id: "sensor-improved",
+		crewRequired: 3,
+		powerDrawMW: 5,
 		name: "Improved Survey Sensor",
 		category: "sensor-suite",
 		massKg: 600,
 		description: "Enhanced sensor array with improved spectral resolution and depth penetration.",
 		prerequisiteTech: "advanced-telemetry",
-		sensorBonus: 1.5,
+		surveyLevel: 2,
+		surveySpeed: 1.35,
 	},
 	{
 		id: "sensor-deep",
+		crewRequired: 4,
+		powerDrawMW: 10,
 		name: "Deep Scan Array",
 		category: "sensor-suite",
 		massKg: 1_200,
 		description: "High-power synthetic aperture array capable of scanning deep subsurface deposits.",
 		prerequisiteTech: "deep-scan-array",
-		sensorBonus: 2.0,
+		surveyLevel: 3,
+		surveySpeed: 1.75,
 	},
 
 	// Armor
 	{
 		id: "armor-light",
+		crewRequired: 0,
+		powerDrawMW: 0,
 		name: "Light Armor Plating",
 		category: "armor",
 		massKg: 1_500,
@@ -385,6 +451,8 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 	{
 		id: "armor-heavy",
+		crewRequired: 0,
+		powerDrawMW: 0,
 		name: "Heavy Armor Plating",
 		category: "armor",
 		massKg: 3_000,
@@ -394,13 +462,13 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 	},
 ];
 
-export function getUnlockedEngineTiers(researchedTechs: Set<string>): EngineTierDef[] {
+export function getUnlockedEngineTiers(researchedTechs: ReadonlySet<string>): EngineTierDef[] {
 	return ENGINE_TIER_DEFS.filter(
 		(t) => t.prerequisiteTech === null || researchedTechs.has(t.prerequisiteTech),
 	);
 }
 
-export function getUnlockedComponents(researchedTechs: Set<string>): ComponentDef[] {
+export function getUnlockedComponents(researchedTechs: ReadonlySet<string>): ComponentDef[] {
 	return COMPONENT_DEFS.filter(
 		(c) => c.prerequisiteTech === null || researchedTechs.has(c.prerequisiteTech),
 	);

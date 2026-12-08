@@ -1,4 +1,7 @@
+import { findResearch, type ResearchDefinition } from "../data/research";
+import { allocateCapacity } from "../math/capacity-allocation";
 import { DIST_SCALE } from "../math/orbit";
+import { evaluateDesign, SHIPBUILD_KG_PER_BP } from "../math/ship-design-calc";
 import type {
 	BodyEntry,
 	ColonyConstructionProject,
@@ -9,21 +12,55 @@ import type {
 	ColonyResearchProject,
 	ColonyShipbuildProject,
 	ColonyState,
-	ColonyWorkforce,
 	GameLogCategory,
 	PlanetEntry,
 	Result,
+	SavedStateData,
 	ScientistState,
 	ShipDesign,
 	ShipEntry,
 } from "../types";
 import { isPlanetEntry, isSurveyable } from "../types";
-import { findAsteroidEntity, findBody, listShipsAtBody } from "./entities";
+import {
+	type ConstructionDefinition,
+	canAffordConstruction,
+	computeColonyWorkforce,
+	getColonyDailySupplyDrain,
+	getConstructionDef,
+	INSTALLATION_KEYS,
+} from "./colony-economy";
+import { findAsteroidEntity, findBody } from "./entities";
+import {
+	defaultGovernorPolicy,
+	GOVERNOR_LOG_LIMIT,
+	GOVERNOR_REVIEW_DAYS,
+	getGovernor,
+	getGovernorBonuses,
+	governorDecide,
+	governorSkillFor,
+} from "./governor";
 import { addCoalescedNotification } from "./notifications";
+import {
+	canAssignLabs,
+	computeAcademyProgress,
+	getScientistsAtColony,
+	recordResearchCompletion,
+	seedCommandStaff,
+	seedPersonnel,
+	setScientistLabs,
+	tickAcademyTraining,
+} from "./personnel";
 import { err, ok } from "./result";
 import { simTimeToDate, state } from "./state";
 
-const WORKFORCE_RATIO = 0.45;
+export { RESEARCH_DEFS } from "../data/research";
+export {
+	CONSTRUCTION_DEFS,
+	canAffordConstruction,
+	computeColonyWorkforce,
+	computeSupplyDrain,
+} from "./colony-economy";
+
 const BASE_STORAGE_CAPACITY = 100_000;
 const STORAGE_CAPACITY_PER_INSTALLATION = 50_000;
 const BASE_SERVICE_QUALITY = 0.5;
@@ -31,16 +68,6 @@ const BASE_MINING_RATE = 10;
 const BASE_RESEARCH_RATE = 5;
 const BASE_CONSTRUCTION_BP_RATE = 2;
 const CATEGORY_GROWTH_RATE = 0.0015;
-const _ACADEMY_BASE_RATE = 0.001; // ~1000 days per scientist at quality 1.0 with 1 academy
-const SUPPLY_CONSUMPTION_RATE = 0.001; // 1 supply per 1000 pop per day
-
-export function computeSupplyDrain(
-	population: number,
-	supplyMultiplier: number,
-	simDtDays: number,
-): number {
-	return population * SUPPLY_CONSUMPTION_RATE * supplyMultiplier * simDtDays;
-}
 
 export function computeSupplyPenalty(supplies: number, dailyDrain: number): number {
 	if (dailyDrain <= 0) return 1.0;
@@ -49,9 +76,6 @@ export function computeSupplyPenalty(supplies: number, dailyDrain: number): numb
 	if (daysRemaining <= 0) return 0.5;
 	return 0.5 + 0.5 * (daysRemaining / 90);
 }
-
-let projectCounter = 0;
-let scientistCounter = 0;
 
 // Per-colony project index — eliminates O(C×P) scan in tickResearch / checkColonyWarnings.
 const _projectsByColony = new Map<string, Set<ColonyResearchProject>>();
@@ -79,132 +103,6 @@ export function rebuildProjectIndex(): void {
 export function getProjectsForColony(bodyName: string): Set<ColonyResearchProject> {
 	return _projectsByColony.get(bodyName) ?? new Set();
 }
-
-type ResearchCategory = "industry" | "survey" | "logistics" | "research" | "biology" | "propulsion";
-
-const RESEARCH_CATEGORIES: ResearchCategory[] = [
-	"industry",
-	"survey",
-	"logistics",
-	"research",
-	"biology",
-	"propulsion",
-];
-
-const SCIENTIST_NAMES = [
-	"John Doe",
-	"Maya Ivanova",
-	"Victor Hale",
-	"Elena Park",
-	"Darius Quinn",
-	"Rina Solberg",
-	"Anika Rao",
-	"Thomas Vale",
-	"Nadia Ilyin",
-	"Sara Kincaid",
-	"Haruto Sato",
-	"Milo Graves",
-];
-
-interface ConstructionDefinition {
-	id: ColonyInstallationId;
-	name: string;
-	bpCost: number;
-	description: string;
-	resourceCost?: Record<string, number>;
-}
-
-interface ResearchDefinition {
-	id: string;
-	name: string;
-	category: ResearchCategory;
-	rpCost: number;
-	difficulty: number;
-	description: string;
-	effectText: string;
-	prerequisites: string[];
-}
-
-export const CONSTRUCTION_DEFS: ConstructionDefinition[] = [
-	{
-		id: "construction-factory",
-		name: "Construction Factory",
-		bpCost: 120,
-		description: "Adds colony build capacity for new installations.",
-		resourceCost: { iron: 500, copper: 150, aluminum: 100 },
-	},
-	{
-		id: "mine",
-		name: "Mine",
-		bpCost: 80,
-		description: "Extracts surveyed deposits into colony stockpiles.",
-		resourceCost: { iron: 200, copper: 50 },
-	},
-	{
-		id: "lab",
-		name: "Research Lab",
-		bpCost: 120,
-		description: "Generates RP for colony-local research projects.",
-		resourceCost: { iron: 400, copper: 200, silicon: 100 },
-	},
-	{
-		id: "repair-yard",
-		name: "Repair Yard",
-		bpCost: 90,
-		description: "Improves overhaul and refit throughput for ships in port.",
-		resourceCost: { iron: 350, copper: 100, aluminum: 100 },
-	},
-	{
-		id: "fuel-depot",
-		name: "Fuel Depot",
-		bpCost: 70,
-		description: "Improves refueling throughput and expands local fuel handling.",
-		resourceCost: { iron: 300, copper: 100, aluminum: 50 },
-	},
-	{
-		id: "academy",
-		name: "Academy",
-		bpCost: 100,
-		description: "Foundational training infrastructure for future officers and specialists.",
-		resourceCost: { iron: 300, copper: 100 },
-	},
-	{
-		id: "storage",
-		name: "Storage",
-		bpCost: 60,
-		description: "Increases stockpile capacity and logistics slack.",
-		resourceCost: { iron: 150, aluminum: 50 },
-	},
-	{
-		id: "shipyard",
-		name: "Shipyard",
-		bpCost: 180,
-		description:
-			"Limited hull construction and refit capacity. Placeholder for future ship production.",
-		resourceCost: { iron: 1000, copper: 300, aluminum: 200, silicon: 100 },
-	},
-	{
-		id: "automated-mine",
-		name: "Automated Mine",
-		bpCost: 120,
-		description: "Robotic mining installation. No workforce required.",
-		resourceCost: { iron: 400, copper: 150, aluminum: 100, silicon: 50 },
-	},
-	{
-		id: "mass-driver",
-		name: "Mass Driver",
-		bpCost: 200,
-		description: "Electromagnetic launcher for shipping resources to other colonies.",
-		resourceCost: { iron: 800, copper: 300, aluminum: 200, silicon: 150 },
-	},
-	{
-		id: "fuel-refinery",
-		name: "Fuel Refinery",
-		bpCost: 100,
-		description: "Converts methane from stockpile into ship fuel.",
-		resourceCost: { iron: 400, copper: 150, methane: 200 },
-	},
-];
 
 interface ProductionDefinition {
 	id: string;
@@ -238,394 +136,10 @@ export const PRODUCTION_DEFS: readonly ProductionDefinition[] = [
 	},
 ];
 
-export const RESEARCH_DEFS: ResearchDefinition[] = [
-	// --- Survey ---
-	{
-		id: "survey-automation",
-		name: "Survey Automation",
-		category: "survey",
-		rpCost: 120,
-		difficulty: 1.1,
-		description: "Refines mission-planning and scan interpretation routines.",
-		effectText: "-15% survey duration",
-		prerequisites: [],
-	},
-	{
-		id: "advanced-telemetry",
-		name: "Advanced Telemetry",
-		category: "survey",
-		rpCost: 250,
-		difficulty: 1.2,
-		description:
-			"Higher-fidelity sensor arrays and real-time data compression improve scan resolution.",
-		effectText: "-20% survey duration. Unlocks level-2 deposit detection.",
-		prerequisites: ["survey-automation"],
-	},
-	{
-		id: "predictive-analysis",
-		name: "Predictive Analysis",
-		category: "survey",
-		rpCost: 500,
-		difficulty: 1.35,
-		description:
-			"Statistical modelling of geological strata lets survey crews target deposits proactively.",
-		effectText: "+30% chance of eureka breakthrough on survey completion.",
-		prerequisites: ["advanced-telemetry"],
-	},
-	{
-		id: "deep-scan-array",
-		name: "Deep Scan Array",
-		category: "survey",
-		rpCost: 1000,
-		difficulty: 1.5,
-		description: "Penetrating gravimetric sensors capable of mapping deep subsurface structure.",
-		effectText: "Unlocks level-3 deposit detection. -25% survey duration.",
-		prerequisites: ["predictive-analysis"],
-	},
-	// --- Industry ---
-	{
-		id: "mining-drills",
-		name: "Improved Mining Drills",
-		category: "industry",
-		rpCost: 120,
-		difficulty: 1.2,
-		description: "Better extraction tooling and haul discipline for frontier colonies.",
-		effectText: "+25% mine output",
-		prerequisites: [],
-	},
-	{
-		id: "fabrication-methods",
-		name: "Fabrication Methods",
-		category: "industry",
-		rpCost: 160,
-		difficulty: 1.4,
-		description: "Improves construction planning and line efficiency for installation builds.",
-		effectText: "+25% construction BP",
-		prerequisites: ["mining-drills"],
-	},
-	{
-		id: "advanced-metallurgy",
-		name: "Advanced Metallurgy",
-		category: "industry",
-		rpCost: 500,
-		difficulty: 1.45,
-		description:
-			"High-temperature alloy processing and vacuum casting unlock superior structural materials.",
-		effectText: "+20% mine output. Unlocks advanced ship hull components.",
-		prerequisites: ["fabrication-methods"],
-	},
-	{
-		id: "nano-manufacturing",
-		name: "Nano-Manufacturing",
-		category: "industry",
-		rpCost: 1000,
-		difficulty: 1.6,
-		description: "Molecular-scale assembly lines produce components with near-zero tolerance error.",
-		effectText: "+30% construction BP. -20% component mass for manufactured ship parts.",
-		prerequisites: ["advanced-metallurgy"],
-	},
-	// --- Logistics ---
-	{
-		id: "maintenance-doctrine",
-		name: "Maintenance Doctrine",
-		category: "logistics",
-		rpCost: 140,
-		difficulty: 1.3,
-		description: "Standardized service routines for yard crews and depot handling.",
-		effectText: "+15% repair/refuel quality",
-		prerequisites: [],
-	},
-	{
-		id: "supply-optimization",
-		name: "Supply Optimization",
-		category: "logistics",
-		rpCost: 250,
-		difficulty: 1.35,
-		description:
-			"Inventory forecasting and route compression reduce waste across the logistics chain.",
-		effectText: "-20% supply consumption rate. +10% refuel quality.",
-		prerequisites: ["maintenance-doctrine"],
-	},
-	{
-		id: "fleet-logistics",
-		name: "Fleet Logistics",
-		category: "logistics",
-		rpCost: 500,
-		difficulty: 1.4,
-		description: "Multi-ship resupply coordination and underway replenishment protocols.",
-		effectText: "+15% overhaul quality.",
-		prerequisites: ["supply-optimization"],
-	},
-	{
-		id: "rapid-refit",
-		name: "Rapid Refit",
-		category: "logistics",
-		rpCost: 1000,
-		difficulty: 1.5,
-		description: "Modular ship architecture and pre-staged component bundles cut major refit time.",
-		effectText: "-40% major refit duration. Hull ceiling degradation rate -25%.",
-		prerequisites: ["fleet-logistics"],
-	},
-	// --- Research ---
-	{
-		id: "lab-instrumentation",
-		name: "Lab Instrumentation",
-		category: "research",
-		rpCost: 150,
-		difficulty: 1.35,
-		description: "Denser instrumentation packages for better throughput per active lab.",
-		effectText: "+20% research output per lab",
-		prerequisites: [],
-	},
-	{
-		id: "sensor-theory",
-		name: "Sensor Theory",
-		category: "research",
-		rpCost: 250,
-		difficulty: 1.4,
-		description: "Unified mathematical framework for passive and active sensor interpretation.",
-		effectText: "+15% research output. Prerequisite for advanced survey sensors.",
-		prerequisites: ["lab-instrumentation"],
-	},
-	{
-		id: "applied-physics",
-		name: "Applied Physics",
-		category: "research",
-		rpCost: 500,
-		difficulty: 1.45,
-		description:
-			"Practical derivations from theoretical physics yield breakthroughs in materials and propulsion.",
-		effectText: "+20% research output.",
-		prerequisites: ["sensor-theory"],
-	},
-	{
-		id: "unified-field-theory",
-		name: "Unified Field Theory",
-		category: "research",
-		rpCost: 1000,
-		difficulty: 1.6,
-		description:
-			"A coherent model of fundamental forces enables a new generation of energy and propulsion systems.",
-		effectText: "+30% research output.",
-		prerequisites: ["applied-physics"],
-	},
-	// --- Biology ---
-	{
-		id: "basic-hydroponics",
-		name: "Basic Hydroponics",
-		category: "biology",
-		rpCost: 120,
-		difficulty: 1.15,
-		description:
-			"Closed-cycle nutrient delivery and growth lighting for food production in any environment.",
-		effectText: "Unlocks hydroponics installation. Colony food production enables population growth.",
-		prerequisites: [],
-	},
-	{
-		id: "genetic-medicine",
-		name: "Genetic Medicine",
-		category: "biology",
-		rpCost: 250,
-		difficulty: 1.3,
-		description: "Targeted gene therapies and population health monitoring improve colony longevity.",
-		effectText: "+15% population growth rate. Scientist and officer career lengths extended.",
-		prerequisites: ["basic-hydroponics"],
-	},
-	{
-		id: "closed-cycle-life-support",
-		name: "Closed-Cycle Life Support",
-		category: "biology",
-		rpCost: 250,
-		difficulty: 1.3,
-		description:
-			"Atmospheric recycling and water reclamation reduce crew supply requirements on long deployments.",
-		effectText: "-20% ship supply consumption rate. Extended crew endurance.",
-		prerequisites: ["basic-hydroponics"],
-	},
-	{
-		id: "xenobiology",
-		name: "Xenobiology",
-		category: "biology",
-		rpCost: 500,
-		difficulty: 1.45,
-		description:
-			"Study of non-terrestrial biochemistry and atmospheric chemistry enables biosphere classification.",
-		effectText: "Prerequisite for terraforming. Unlocks habitability assessment surveys.",
-		prerequisites: ["genetic-medicine", "closed-cycle-life-support"],
-	},
-	{
-		id: "terraforming",
-		name: "Terraforming",
-		category: "biology",
-		rpCost: 1000,
-		difficulty: 1.6,
-		description:
-			"Long-duration atmospheric seeding, ice delivery, and microorganism introduction can transform a hostile world over decades.",
-		effectText: "Unlocks terraforming colony projects. Habitability modification rate: +0.001/year.",
-		prerequisites: ["xenobiology"],
-	},
-	// --- Propulsion ---
-	{
-		id: "nuclear-pulse-engine",
-		name: "Nuclear Pulse Engine",
-		category: "propulsion",
-		rpCost: 200,
-		difficulty: 1.2,
-		description:
-			"Directional nuclear detonations against a pusher plate. Extreme thrust, very poor efficiency.",
-		effectText: "Unlocks Nuclear Pulse engine tier.",
-		prerequisites: [],
-	},
-	{
-		id: "ion-drive",
-		name: "Ion Drive",
-		category: "propulsion",
-		rpCost: 300,
-		difficulty: 1.3,
-		description: "Electrostatic ion acceleration. Extremely fuel-efficient but very low thrust.",
-		effectText: "Unlocks Ion Drive engine tier.",
-		prerequisites: [],
-	},
-	{
-		id: "magneto-drive",
-		name: "Magnetospheric Drive",
-		category: "propulsion",
-		rpCost: 500,
-		difficulty: 1.4,
-		description:
-			"Uses fusion reactor magnetic field to accelerate solar wind plasma. Near-zero fuel in inner system.",
-		effectText: "Unlocks Magnetospheric Drive engine tier.",
-		prerequisites: ["ion-drive"],
-	},
-	{
-		id: "icf-drive",
-		name: "ICF Drive",
-		category: "propulsion",
-		rpCost: 500,
-		difficulty: 1.4,
-		description:
-			"Fusion pellet detonations for thrust. First engine competitive on both thrust and efficiency.",
-		effectText: "Unlocks ICF Drive engine tier.",
-		prerequisites: ["nuclear-pulse-engine"],
-	},
-	{
-		id: "mcf-drive",
-		name: "MCF Drive",
-		category: "propulsion",
-		rpCost: 800,
-		difficulty: 1.5,
-		description: "Sustained fusion exhaust via magnetic nozzle. Best all-rounder in fusion era.",
-		effectText: "Unlocks MCF Drive engine tier.",
-		prerequisites: ["icf-drive"],
-	},
-	{
-		id: "plasma-drive",
-		name: "Plasma Drive",
-		category: "propulsion",
-		rpCost: 1200,
-		difficulty: 1.6,
-		description:
-			"TN field-shaped plasma exhaust. Step change in efficiency over conventional drives.",
-		effectText: "Unlocks Plasma Drive engine tier.",
-		prerequisites: ["mcf-drive"],
-	},
-	{
-		id: "am-solid-drive",
-		name: "AM Solid-Core Drive",
-		category: "propulsion",
-		rpCost: 2000,
-		difficulty: 1.7,
-		description: "Antimatter heats solid-core heat exchanger. Reliable antimatter propulsion.",
-		effectText: "Unlocks AM Solid-Core Drive engine tier.",
-		prerequisites: ["plasma-drive"],
-	},
-	{
-		id: "am-gas-drive",
-		name: "AM Gas-Core Drive",
-		category: "propulsion",
-		rpCost: 3000,
-		difficulty: 1.8,
-		description:
-			"Antihydrogen annihilates in gaseous uranium core. Very hot, high thermal signature.",
-		effectText: "Unlocks AM Gas-Core Drive engine tier.",
-		prerequisites: ["am-solid-drive"],
-	},
-	{
-		id: "am-plasma-drive",
-		name: "AM Plasma-Core Drive",
-		category: "propulsion",
-		rpCost: 4000,
-		difficulty: 1.9,
-		description:
-			"Direct plasma exhaust from matter-antimatter annihilation. Fastest engine in the game.",
-		effectText: "Unlocks AM Plasma-Core Drive engine tier.",
-		prerequisites: ["am-gas-drive"],
-	},
-	{
-		id: "am-beam-drive",
-		name: "AM Beam-Core Drive",
-		category: "propulsion",
-		rpCost: 3500,
-		difficulty: 1.85,
-		description: "Charged pion beam exhaust. Maximum propulsive efficiency, moderate thrust.",
-		effectText: "Unlocks AM Beam-Core Drive engine tier.",
-		prerequisites: ["am-plasma-drive"],
-	},
-	{
-		id: "gravity-drive",
-		name: "Gravity Drive",
-		category: "propulsion",
-		rpCost: 5000,
-		difficulty: 2.0,
-		description: "TN field spacetime gradient manipulation. No propellant, no exhaust signature.",
-		effectText: "Unlocks Gravity Drive engine tier.",
-		prerequisites: ["plasma-drive"],
-	},
-	{
-		id: "photonic-drive",
-		name: "Photonic Drive",
-		category: "propulsion",
-		rpCost: 8000,
-		difficulty: 2.2,
-		description: "Pure photon exhaust powered by vacuum energy. No fuel, infinite endurance.",
-		effectText: "Unlocks Photonic Drive engine tier. Capstone propulsion.",
-		prerequisites: ["am-beam-drive", "gravity-drive"],
-	},
-];
-
-const INSTALLATION_WORKERS: Record<keyof ColonyInstallations, number> = {
-	constructionFactory: 50_000,
-	repairYard: 50_000,
-	fuelDepot: 25_000,
-	mine: 50_000,
-	lab: 100_000,
-	academy: 50_000,
-	storage: 10_000,
-	shipyard: 250_000,
-	automatedMine: 0,
-	massDriver: 10_000,
-	fuelRefinery: 50_000,
-};
-
-function rand(): number {
-	return state.masterRng ? state.masterRng() : Math.random();
-}
-
-function pickCategory(): ResearchCategory {
-	const idx = Math.floor(rand() * RESEARCH_CATEGORIES.length);
-	return RESEARCH_CATEGORIES[Math.max(0, Math.min(RESEARCH_CATEGORIES.length - 1, idx))];
-}
-
 function bodyDistanceAU(body: BodyEntry): number {
 	if (body.data.distance > 0 && !body.isMoon) return body.data.distance;
 	const { x, y, z } = body.mesh.position;
 	return (Math.hypot(x, y, z) / DIST_SCALE) ** 2;
-}
-
-function makeScientistName(): string {
-	const idx = scientistCounter % SCIENTIST_NAMES.length;
-	const cycle = Math.floor(scientistCounter / SCIENTIST_NAMES.length);
-	return cycle === 0 ? SCIENTIST_NAMES[idx] : `${SCIENTIST_NAMES[idx]} ${cycle + 1}`;
 }
 
 function clampBonus(value: number): number {
@@ -711,44 +225,21 @@ function createColony(
 		constructionProjects: [],
 		productionProjects: [],
 		shipbuildProjects: [],
-		transferQueue: [],
 		massDriverTarget: null,
+		academyTrack: "science",
 		academyProgress: 0,
+		governorId: null,
+		governorPolicy: defaultGovernorPolicy(),
 	};
-}
-
-function seedInitialScientistsAtColony(bodyName: string, count: number): void {
-	for (let i = 0; i < count; i++) {
-		const primary = pickCategory();
-		let secondary = pickCategory();
-		if (secondary === primary)
-			secondary =
-				RESEARCH_CATEGORIES[(RESEARCH_CATEGORIES.indexOf(primary) + 1) % RESEARCH_CATEGORIES.length];
-		const scientist: ScientistState = {
-			id: `scientist-${scientistCounter++}`,
-			name: makeScientistName(),
-			colonyBodyName: bodyName,
-			primaryCategory: primary,
-			secondaryCategory: secondary,
-			activeProjectTechId: null,
-			projectQueue: [],
-			assignedLabs: 0,
-			adminCap: 1 + Math.floor(rand() * 5),
-			categoryBonuses: {
-				[primary]: clampBonus(0.15 + rand() * 0.35),
-				[secondary]: clampBonus(0.05 + rand() * 0.2),
-			},
-			completedProjects: [],
-			experienceByCategory: {},
-		};
-		state.scientists.set(scientist.id, scientist);
-	}
 }
 
 export function seedStartingColonies(): void {
 	state.colonies.clear();
 	state.scientists.clear();
+	state.officers.clear();
+	state.administrators.clear();
 	state.researchProjects.clear();
+	rebuildProjectIndex();
 	state.gameLog = [];
 
 	const [earth] = findBody("Earth");
@@ -765,6 +256,7 @@ export function seedStartingColonies(): void {
 					fuelDepot: 4,
 					mine: 2,
 					lab: 4,
+					school: 1,
 					academy: 1,
 					storage: 6,
 					shipyard: 1,
@@ -785,7 +277,7 @@ export function seedStartingColonies(): void {
 				},
 			),
 		);
-		seedInitialScientistsAtColony(earth.data.name, 5);
+		seedPersonnel(earth.data.name, 5, true);
 		return;
 	}
 
@@ -810,6 +302,7 @@ export function seedStartingColonies(): void {
 				fuelDepot: 1,
 				mine: 1,
 				lab: 1,
+				school: 0,
 				academy: 0,
 				storage: 2,
 				shipyard: 0,
@@ -820,15 +313,15 @@ export function seedStartingColonies(): void {
 			{ fuelKg: 100_000, supplies: 2_000 },
 		),
 	);
-	seedInitialScientistsAtColony(fallback.data.name, 2);
+	seedPersonnel(fallback.data.name, 2, false);
 }
 
-export function getScientistsAtColony(bodyName: string): ScientistState[] {
-	const scientists: ScientistState[] = [];
-	for (const scientist of state.scientists.values()) {
-		if (scientist.colonyBodyName === bodyName) scientists.push(scientist);
-	}
-	return scientists;
+export function seedMissingStartingCommandStaff(saved: SavedStateData): void {
+	const officers = saved.officers === undefined && state.officers.size === 0;
+	const administrator = saved.administrators === undefined && state.administrators.size === 0;
+	if (!officers && !administrator) return;
+	const firstColony = state.colonies.values().next().value;
+	if (firstColony) seedCommandStaff(firstColony.bodyName, officers, administrator);
 }
 
 function getScientist(scientistId: string): Result<ScientistState> {
@@ -836,25 +329,8 @@ function getScientist(scientistId: string): Result<ScientistState> {
 	return scientist ? ok(scientist) : err();
 }
 
-export function setScientistLabs(scientistId: string, requestedLabs: number): boolean {
-	const [scientist, found] = getScientist(scientistId);
-	if (!found) return false;
-	const [colony, colonyFound] = getColony(scientist.colonyBodyName);
-	if (!colonyFound) return false;
-	const nextLabs = Math.max(0, Math.floor(requestedLabs));
-	if (nextLabs > scientist.adminCap) return false;
-	let assignedElsewhere = 0;
-	for (const peer of getScientistsAtColony(colony.bodyName)) {
-		if (peer.id === scientist.id) continue;
-		assignedElsewhere += peer.assignedLabs;
-	}
-	if (assignedElsewhere + nextLabs > colony.installations.lab) return false;
-	scientist.assignedLabs = nextLabs;
-	return true;
-}
-
 function getResearchDef(techId: string): Result<ResearchDefinition> {
-	const def = RESEARCH_DEFS.find((entry) => entry.id === techId);
+	const def = findResearch(techId);
 	return def ? ok(def) : err();
 }
 
@@ -870,8 +346,7 @@ function canStartProject(scientist: ScientistState, techId: string): boolean {
 	for (const prereq of def.prerequisites) {
 		if (!state.researchedTechs.has(prereq)) return false;
 	}
-	const [colony, colonyFound] = getColony(scientist.colonyBodyName);
-	if (!colonyFound || colony.installations.lab <= 0) return false;
+	if (!canAssignLabs(scientist, scientist.assignedLabs) || scientist.assignedLabs <= 0) return false;
 	const [existing, existingFound] = getProject(def.id);
 	if (!existingFound) return true;
 	if (existing.leadScientistId === scientist.id) return false;
@@ -885,55 +360,60 @@ export function canResearchTech(techId: string): boolean {
 	return def.prerequisites.every((p) => state.researchedTechs.has(p));
 }
 
-function maybeActivateNextProject(scientist: ScientistState): void {
-	if (scientist.activeProjectTechId !== null) return;
-	while (scientist.projectQueue.length > 0) {
-		const nextTechId = scientist.projectQueue[0];
-		if (!canStartProject(scientist, nextTechId)) {
-			scientist.projectQueue.shift();
-			continue;
-		}
-		const [existing, found] = getProject(nextTechId);
-		if (found) {
-			existing.leadScientistId = scientist.id;
-			existing.colonyBodyName = scientist.colonyBodyName;
-			existing.paused = false;
-			existing.startedAt ??= state.simTime.days;
-			existing.assignedLabs = Math.min(scientist.assignedLabs, scientist.adminCap);
-		} else {
-			const [def] = getResearchDef(nextTechId);
-			const newProject: ColonyResearchProject = {
-				techId: nextTechId,
-				colonyBodyName: scientist.colonyBodyName,
-				leadScientistId: scientist.id,
-				assignedLabs: Math.min(scientist.assignedLabs, scientist.adminCap),
-				progressRp: 0,
-				paused: false,
-				queuedAt: state.simTime.days,
-				startedAt: state.simTime.days,
-				difficulty: def?.difficulty ?? 1,
-			};
-			state.researchProjects.set(nextTechId, newProject);
-			_indexAdd(newProject);
-		}
-		scientist.activeProjectTechId = nextTechId;
-		scientist.projectQueue.shift();
-		break;
-	}
+function activateProject(scientist: ScientistState, techId: string): void {
+	if (!scientist.colonyBodyName) return;
+	const existing = state.researchProjects.get(techId);
+	if (existing) _indexRemove(existing);
+	const project: ColonyResearchProject = {
+		techId,
+		colonyBodyName: scientist.colonyBodyName,
+		leadScientistId: scientist.id,
+		assignedLabs: scientist.assignedLabs,
+		progressRp: existing?.progressRp ?? 0,
+		paused: false,
+		queuedAt: existing?.queuedAt ?? state.simTime.days,
+		startedAt: existing?.startedAt ?? state.simTime.days,
+		difficulty: existing?.difficulty ?? getResearchDef(techId)[0]?.difficulty ?? 1,
+	};
+	state.researchProjects.set(techId, project);
+	_indexAdd(project);
+	scientist.activeProjectTechId = techId;
 }
 
-export function queueResearchProjectForScientist(scientistId: string, techId: string): boolean {
-	const [scientist, found] = getScientist(scientistId);
-	if (!found) return false;
-	if (!canStartProject(scientist, techId) && state.researchedTechs.has(techId)) return false;
-	if (scientist.activeProjectTechId === techId) return false;
-	if (scientist.projectQueue.includes(techId)) return false;
-	const [existing, existingFound] = getProject(techId);
-	if (existingFound && existing.leadScientistId && existing.leadScientistId !== scientist.id)
-		return false;
+function maybeActivateNextProject(scientist: ScientistState): void {
+	if (scientist.activeProjectTechId !== null) return;
+	scientist.projectQueue = scientist.projectQueue.filter(
+		(techId) => !state.researchedTechs.has(techId),
+	);
+	const index = scientist.projectQueue.findIndex((techId) => canStartProject(scientist, techId));
+	if (index < 0) return;
+	const [techId] = scientist.projectQueue.splice(index, 1);
+	activateProject(scientist, techId);
+}
+
+export function queueResearchProjectForScientist(
+	scientistId: string,
+	techId: string,
+	requestedLabs?: number,
+): { ok: true } | { ok: false; message: string } {
+	const scientist = state.scientists.get(scientistId);
+	if (!scientist?.colonyBodyName || !state.colonies.has(scientist.colonyBodyName))
+		return { ok: false, message: "Choose a scientist stationed at a colony." };
+	if (!getResearchDef(techId)[1] || state.researchedTechs.has(techId))
+		return { ok: false, message: "Choose an unfinished research technology." };
+	if (scientist.activeProjectTechId === techId || scientist.projectQueue.includes(techId))
+		return { ok: false, message: "This scientist already has that project." };
+	if (state.researchProjects.get(techId)?.leadScientistId)
+		return { ok: false, message: "Another scientist already leads that project." };
+	const labs = requestedLabs ?? scientist.assignedLabs;
+	if (labs <= 0) return { ok: false, message: "Assign at least one lab to queue a project." };
+	if (!canAssignLabs(scientist, labs))
+		return { ok: false, message: "Lab count exceeds available labs or the scientist's limit." };
+	if (requestedLabs !== undefined && !scientist.activeProjectTechId)
+		setScientistLabs(scientistId, labs);
 	scientist.projectQueue.push(techId);
 	maybeActivateNextProject(scientist);
-	return true;
+	return { ok: true };
 }
 
 export function reorderScientistQueue(
@@ -983,19 +463,32 @@ export function cancelResearchProject(techId: string): boolean {
 }
 
 export function setResearchPaused(techId: string, paused: boolean): boolean {
-	const [project, found] = getProject(techId);
-	if (!found) return false;
-	project.paused = paused;
-	if (paused && project.leadScientistId) {
-		const [scientist, scientistFound] = getScientist(project.leadScientistId);
-		if (scientistFound && scientist.activeProjectTechId === techId)
+	const project = state.researchProjects.get(techId);
+	if (!project) return false;
+	if (project.paused === paused) return true;
+	const scientist = state.scientists.get(project.leadScientistId ?? "");
+	if (paused) {
+		project.paused = true;
+		project.resumeLabs = project.assignedLabs;
+		project.assignedLabs = 0;
+		if (scientist?.activeProjectTechId === techId) {
 			scientist.activeProjectTechId = null;
+			scientist.assignedLabs = 0;
+		}
+		return true;
 	}
-	if (!paused && project.leadScientistId) {
-		const [scientist, scientistFound] = getScientist(project.leadScientistId);
-		if (scientistFound && scientist.activeProjectTechId === null)
-			scientist.activeProjectTechId = techId;
-	}
+	if (
+		!scientist ||
+		scientist.activeProjectTechId !== null ||
+		scientist.colonyBodyName !== project.colonyBodyName
+	)
+		return false;
+	const labs = scientist.assignedLabs || project.resumeLabs || 1;
+	if (!canAssignLabs(scientist, labs)) return false;
+	scientist.assignedLabs = labs;
+	scientist.activeProjectTechId = techId;
+	project.assignedLabs = labs;
+	project.paused = false;
 	return true;
 }
 
@@ -1004,8 +497,8 @@ function completeProject(project: ColonyResearchProject, scientist: ScientistSta
 	state.researchProjects.delete(project.techId);
 	_indexRemove(project);
 	scientist.activeProjectTechId = null;
-	scientist.completedProjects.push(project.techId);
 	const [def] = getResearchDef(project.techId);
+	recordResearchCompletion(scientist, project.techId, def?.name ?? project.techId);
 	pushGameLog("Research", `Completed ${def?.name ?? project.techId}`, {
 		techId: project.techId,
 		scientist: scientist.name,
@@ -1033,36 +526,47 @@ export function computeResearchProgress(
 	return { rpGain, experienceGain, bonusGrowth };
 }
 
-function tickResearchProject(project: ColonyResearchProject, simDtDays: number): void {
-	if (project.paused || !project.leadScientistId) return;
-	const [def, defFound] = getResearchDef(project.techId);
-	const [scientist, scientistFound] = getScientist(project.leadScientistId);
-	const [colony, colonyFound] = getColony(project.colonyBodyName);
-	if (!defFound || !scientistFound || !colonyFound) return;
-	if (scientist.colonyBodyName !== colony.bodyName) return;
-	if (scientist.activeProjectTechId !== project.techId) return;
-	const qualities = computeColonyQualities(colony);
-	const effectiveLabs = Math.min(
-		scientist.assignedLabs,
-		scientist.adminCap,
-		colony.installations.lab,
-	);
-	project.assignedLabs = effectiveLabs;
-	if (effectiveLabs <= 0) return;
-	const categoryMultiplier = getScientistMultiplier(scientist, def.category);
-	const progress = computeResearchProgress(
-		effectiveLabs,
-		qualities.research,
-		categoryMultiplier,
+export function computeProjectRpPerDay(
+	colony: ColonyState,
+	project: ColonyResearchProject,
+	scientist = state.scientists.get(project.leadScientistId ?? ""),
+): number {
+	const [def] = getResearchDef(project.techId);
+	if (!def || !scientist || project.paused || scientist.id !== project.leadScientistId) return 0;
+	if (
+		project.colonyBodyName !== colony.bodyName ||
+		scientist.colonyBodyName !== colony.bodyName ||
+		scientist.activeProjectTechId !== project.techId
+	)
+		return 0;
+	const labs = Math.min(scientist.assignedLabs, scientist.adminCap, colony.installations.lab);
+	return computeResearchProgress(
+		labs,
+		computeColonyQualities(colony).research,
+		getScientistMultiplier(scientist, def.category),
 		def.difficulty,
-		simDtDays,
-	);
-	project.progressRp += progress.rpGain;
-	colony.researchPoints += progress.rpGain;
+		1,
+	).rpGain;
+}
+
+function tickResearchProject(
+	colony: ColonyState,
+	project: ColonyResearchProject,
+	simDtDays: number,
+): void {
+	const [def] = getResearchDef(project.techId);
+	const scientist = state.scientists.get(project.leadScientistId ?? "");
+	const rpPerDay = computeProjectRpPerDay(colony, project, scientist);
+	if (!def || !scientist || rpPerDay <= 0) return;
+	const gain = rpPerDay * simDtDays;
+	const experienceGain = simDtDays * def.difficulty;
+	project.progressRp += gain;
+	colony.researchPoints += gain;
 
 	ensureExperienceKey(scientist, def.category);
-	scientist.experienceByCategory[def.category] += progress.experienceGain;
-	const grown = scientist.categoryBonuses[def.category] + progress.bonusGrowth;
+	scientist.experience += experienceGain;
+	scientist.experienceByCategory[def.category] += experienceGain;
+	const grown = scientist.categoryBonuses[def.category] + experienceGain * CATEGORY_GROWTH_RATE;
 	scientist.categoryBonuses[def.category] = clampBonus(grown);
 
 	if (project.progressRp >= def.rpCost) {
@@ -1070,71 +574,23 @@ function tickResearchProject(project: ColonyResearchProject, simDtDays: number):
 	}
 }
 
-function getDeadheadCapacityForShip(ship: ShipEntry): number {
-	if (ship.crew.count < 10) return 0;
-	return Math.min(Math.floor(ship.crew.count * 0.1), 20);
-}
-
-function routeTransferQueue(colony: ColonyState): void {
-	if (colony.transferQueue.length === 0) return;
-	const request = colony.transferQueue[0];
-	if (request.status !== "queued") return;
-	const ships = listShipsAtBody(colony.bodyName);
-	const ship = ships.find((entry) => getDeadheadCapacityForShip(entry) > 0);
-	if (!ship) return;
-	request.status = "in-transit";
-	request.assignedShipName = ship.data.name;
-	request.estimatedArrivalDay = state.simTime.days + 3;
-}
-
-function settleTransfers(colony: ColonyState): void {
-	while (colony.transferQueue.length > 0) {
-		const first = colony.transferQueue[0];
-		if (first.status !== "in-transit") break;
-		if ((first.estimatedArrivalDay ?? Number.POSITIVE_INFINITY) > state.simTime.days) break;
-		const [scientist, found] = getScientist(first.scientistId);
-		if (found) {
-			scientist.colonyBodyName = first.destinationBodyName;
-			if (scientist.activeProjectTechId) {
-				const [project, projectFound] = getProject(scientist.activeProjectTechId);
-				if (projectFound) {
-					project.paused = true;
-					project.leadScientistId = null;
-				}
-				scientist.activeProjectTechId = null;
-			}
-			pushGameLog("Logistics", `Scientist transfer complete: ${scientist.name}`, {
-				scientist: scientist.name,
-				origin: first.originBodyName,
-				destination: first.destinationBodyName,
-				ship: first.assignedShipName,
-			});
-		}
-		colony.transferQueue.shift();
-	}
-}
-
-export function computeColonyWorkforce(colony: ColonyState): ColonyWorkforce {
-	const availableWorkers = Math.floor(colony.population * WORKFORCE_RATIO * colony.habitability);
-	const usedWorkers =
-		colony.installations.constructionFactory * INSTALLATION_WORKERS.constructionFactory +
-		colony.installations.repairYard * INSTALLATION_WORKERS.repairYard +
-		colony.installations.fuelDepot * INSTALLATION_WORKERS.fuelDepot +
-		colony.installations.mine * INSTALLATION_WORKERS.mine +
-		colony.installations.lab * INSTALLATION_WORKERS.lab +
-		colony.installations.academy * INSTALLATION_WORKERS.academy +
-		colony.installations.storage * INSTALLATION_WORKERS.storage +
-		colony.installations.shipyard * INSTALLATION_WORKERS.shipyard +
-		(colony.installations.fuelRefinery ?? 0) * INSTALLATION_WORKERS.fuelRefinery;
-	const staffingRatio =
-		usedWorkers <= 0 ? 1 : Math.max(0, Math.min(1, availableWorkers / usedWorkers));
+function getAcademyBonuses(colony: ColonyState) {
+	const schools = colony.installations.school;
+	const yards = colony.installations.shipyard + 0.5 * colony.installations.repairYard;
 	return {
-		totalPopulation: colony.population,
-		workforceRatio: WORKFORCE_RATIO,
-		habitability: colony.habitability,
-		availableWorkers,
-		usedWorkers,
-		staffingRatio,
+		schoolBonus: (0.6 * schools) / (1 + schools),
+		navalBonus: colony.academyTrack === "naval" ? (0.4 * yards) / (1 + yards) : 0,
+	};
+}
+
+export function getAcademyTraining(colony: ColonyState) {
+	const bonuses = getAcademyBonuses(colony);
+	const quality = computeColonyQualities(colony).training;
+	const perDay = computeAcademyProgress(colony.installations.academy, quality, 1);
+	return {
+		...bonuses,
+		quality,
+		daysRemaining: perDay > 0 ? (1 - colony.academyProgress) / perDay : null,
 	};
 }
 
@@ -1142,38 +598,48 @@ export function computeColonyQualities(colony: ColonyState): ColonyQualities {
 	const workforce = computeColonyWorkforce(colony);
 	const staffingRatio = workforce.staffingRatio;
 	const bonuses = getEmpireTechBonuses();
-	const dailyDrain = computeSupplyDrain(colony.population, state.supplyMultiplier, 1);
+	const dailyDrain = getColonyDailySupplyDrain(colony, state.supplyMultiplier);
+	const { schoolBonus, navalBonus } = getAcademyBonuses(colony);
 	const supplyPenalty = computeSupplyPenalty(colony.stockpile.supplies, dailyDrain);
+	const governorBonuses = getGovernorBonuses(colony, state);
 	return {
+		governorBonuses,
 		construction:
 			(BASE_SERVICE_QUALITY + colony.installations.constructionFactory * 0.2) *
 			staffingRatio *
 			bonuses.construction *
+			(1 + governorBonuses.construction) *
 			supplyPenalty,
 		repair:
 			(BASE_SERVICE_QUALITY + colony.installations.repairYard * 0.25) *
 			staffingRatio *
 			bonuses.repair *
+			(1 + governorBonuses.logistics) *
 			supplyPenalty,
 		refuel:
 			(BASE_SERVICE_QUALITY + colony.installations.fuelDepot * 0.25) *
 			staffingRatio *
 			bonuses.refuel *
+			(1 + governorBonuses.logistics) *
 			supplyPenalty,
 		research:
 			(BASE_SERVICE_QUALITY + colony.installations.lab * 0.2) *
 			staffingRatio *
 			bonuses.research *
+			(1 + governorBonuses.science) *
 			supplyPenalty,
-		training:
-			(BASE_SERVICE_QUALITY + colony.installations.academy * 0.2) * staffingRatio * supplyPenalty,
+		training: (1 + schoolBonus) * (1 + navalBonus) * staffingRatio * supplyPenalty,
 		mining:
 			(BASE_SERVICE_QUALITY + colony.installations.mine * 0.2) *
 			staffingRatio *
 			bonuses.mining *
+			(1 + governorBonuses.logistics) *
 			supplyPenalty,
 		shipbuilding:
-			(BASE_SERVICE_QUALITY + colony.installations.shipyard * 0.2) * staffingRatio * supplyPenalty,
+			(BASE_SERVICE_QUALITY + colony.installations.shipyard * 0.2) *
+			staffingRatio *
+			(1 + governorBonuses.construction) *
+			supplyPenalty,
 		storageCapacity:
 			BASE_STORAGE_CAPACITY + colony.installations.storage * STORAGE_CAPACITY_PER_INSTALLATION,
 		staffingRatio,
@@ -1189,10 +655,7 @@ function getEmpireTechBonuses(): {
 	construction: number;
 } {
 	return {
-		survey:
-			(state.researchedTechs.has("survey-automation") ? 1.15 : 1) *
-			(state.researchedTechs.has("advanced-telemetry") ? 1.2 : 1) *
-			(state.researchedTechs.has("deep-scan-array") ? 1.25 : 1),
+		survey: state.researchedTechs.has("survey-automation") ? 1.15 : 1,
 		mining: state.researchedTechs.has("mining-drills") ? 1.25 : 1,
 		repair: state.researchedTechs.has("maintenance-doctrine") ? 1.15 : 1,
 		refuel: state.researchedTechs.has("maintenance-doctrine") ? 1.15 : 1,
@@ -1203,24 +666,6 @@ function getEmpireTechBonuses(): {
 
 export function getSurveySpeedMultiplier(): number {
 	return 1 / getEmpireTechBonuses().survey;
-}
-
-function getConstructionDef(installationId: ColonyInstallationId): ConstructionDefinition {
-	const def = CONSTRUCTION_DEFS.find((entry) => entry.id === installationId);
-	if (!def) throw new Error(`Unknown construction installation: ${installationId}`);
-	return def;
-}
-
-export function canAffordConstruction(
-	colony: ColonyState,
-	installationId: ColonyInstallationId,
-): boolean {
-	const def = getConstructionDef(installationId);
-	if (!def.resourceCost) return true;
-	for (const [resourceId, amount] of Object.entries(def.resourceCost)) {
-		if ((colony.stockpile.resources[resourceId] ?? 0) < amount) return false;
-	}
-	return true;
 }
 
 function deductConstructionResources(colony: ColonyState, def: ConstructionDefinition): void {
@@ -1243,16 +688,10 @@ export function getColonyBuildPointsPerDay(colony: ColonyState): number {
 }
 
 export function getConstructionProjectEtaDays(
+	colony: ColonyState,
 	project: ColonyConstructionProject,
-	bpPerDay: number,
-	totalAllocationPct: number,
 ): number | null {
-	if (project.paused || bpPerDay <= 0 || project.allocationPct <= 0) return null;
-	const def = getConstructionDef(project.installationId);
-	const effectiveRate = bpPerDay * (project.allocationPct / Math.max(totalAllocationPct, 100));
-	if (effectiveRate <= 0) return null;
-	const bpRemaining = project.quantityRemaining * def.bpCost - project.progressBp;
-	return bpRemaining / effectiveRate;
+	return industryEta(colony, project, getConstructionDef(project.installationId).bpCost);
 }
 
 export function getServiceQualityForShip(ship: ShipEntry): number {
@@ -1310,17 +749,11 @@ export function getColonyResourceStock(bodyName: string, resourceId: string): nu
 }
 
 export function getProductionProjectEtaDays(
+	colony: ColonyState,
 	project: ColonyProductionProject,
-	bpPerDay: number,
-	totalAllocationPct: number,
 ): number | null {
-	if (project.paused || bpPerDay <= 0 || project.allocationPct <= 0) return null;
 	const def = getProductionDef(project.itemId);
-	if (!def) return null;
-	const effectiveRate = bpPerDay * (project.allocationPct / Math.max(totalAllocationPct, 100));
-	if (effectiveRate <= 0) return null;
-	const bpRemaining = project.quantityRemaining * def.bpCost - project.progressBp;
-	return bpRemaining / effectiveRate;
+	return def ? industryEta(colony, project, def.bpCost) : null;
 }
 
 export function addConstructionProject(
@@ -1331,17 +764,61 @@ export function addConstructionProject(
 ): ColonyConstructionProject | null {
 	const [colony, found] = getColony(bodyName);
 	if (!found || quantity <= 0 || allocationPct <= 0) return null;
+	return queueConstruction(colony, installationId, quantity, allocationPct, "player");
+}
+
+function queueConstruction(
+	colony: ColonyState,
+	installationId: ColonyInstallationId,
+	quantity: number,
+	allocationPct: number,
+	owner: ColonyConstructionProject["owner"],
+): ColonyConstructionProject {
 	const project: ColonyConstructionProject = {
-		id: `build-${projectCounter++}`,
+		id: `build-${state.idCounters.project++}`,
 		installationId,
+		owner,
 		quantityRemaining: quantity,
 		totalQuantity: quantity,
 		allocationPct,
 		progressBp: 0,
 		paused: false,
 	};
-	colony.constructionProjects.push(project);
+	const governorIndex = colony.constructionProjects.findIndex((entry) => entry.owner === "governor");
+	if (owner === "player" && governorIndex !== -1)
+		colony.constructionProjects.splice(governorIndex, 0, project);
+	else colony.constructionProjects.push(project);
 	return project;
+}
+
+function reviewGovernorPolicy(colony: ColonyState): void {
+	const policy = colony.governorPolicy;
+	const day = state.simTime.days;
+	if (
+		!policy?.enabled ||
+		!getGovernor(colony, state) ||
+		day - policy.lastReviewDay < GOVERNOR_REVIEW_DAYS
+	)
+		return;
+	policy.lastReviewDay = day;
+	const decision = governorDecide(colony, state);
+	if (decision) {
+		queueConstruction(
+			colony,
+			decision.installationType,
+			decision.quantity,
+			decision.allocationPct,
+			"governor",
+		);
+	}
+	policy.log.push({
+		day,
+		action: decision
+			? `Queued ${getConstructionDef(decision.installationType).name}`
+			: "No build queued",
+		reason: decision?.reason ?? "No eligible build under the current policy and queue.",
+	});
+	if (policy.log.length > GOVERNOR_LOG_LIMIT) policy.log.shift();
 }
 
 export function cancelConstructionProject(bodyName: string, projectId: string): void {
@@ -1387,7 +864,7 @@ export function addProductionProject(
 ): ColonyProductionProject | null {
 	if (!getProductionDef(itemId) || quantity <= 0 || allocationPct <= 0) return null;
 	const project: ColonyProductionProject = {
-		id: `prod-${projectCounter++}`,
+		id: `prod-${state.idCounters.project++}`,
 		itemId,
 		quantityRemaining: quantity,
 		totalQuantity: quantity,
@@ -1413,15 +890,22 @@ export function cancelProductionProject(colony: ColonyState, projectId: string):
 
 const BASE_SHIPBUILD_BP_RATE = 1;
 
-const _completedShipbuilds: { designId: string; name: string; bodyName: string }[] = [];
-
-export function drainCompletedShipbuilds(): { designId: string; name: string; bodyName: string }[] {
-	const result = [..._completedShipbuilds];
-	_completedShipbuilds.length = 0;
-	return result;
+interface CompletedShipbuild {
+	designId: string;
+	name: string;
+	bodyName: string;
+	fuelKg: number;
 }
 
-export function computeShipResourceCost(design: ShipDesign): Record<string, number> {
+const _completedShipbuilds: CompletedShipbuild[] = [];
+
+export function drainCompletedShipbuilds(): CompletedShipbuild[] {
+	return _completedShipbuilds.splice(0);
+}
+
+export function computeShipResourceCost(
+	design: Pick<ShipDesign, "dryMassKg">,
+): Record<string, number> {
 	const massKg = design.dryMassKg;
 	return {
 		iron: Math.ceil(massKg / 5),
@@ -1436,12 +920,80 @@ export function getShipbuildBpPerDay(colony: ColonyState): number {
 	return BASE_SHIPBUILD_BP_RATE * colony.installations.shipyard * qualities.shipbuilding;
 }
 
+function hasResources(colony: ColonyState, cost: Record<string, number>): boolean {
+	return Object.entries(cost).every(
+		([id, amount]) => (colony.stockpile.resources[id] ?? 0) >= amount,
+	);
+}
+
 export function canAffordShipbuild(colony: ColonyState, design: ShipDesign): boolean {
-	const cost = computeShipResourceCost(design);
-	for (const [resourceId, amount] of Object.entries(cost)) {
-		if ((colony.stockpile.resources[resourceId] ?? 0) < amount) return false;
+	return hasResources(colony, computeShipResourceCost(design));
+}
+
+export function shipbuildQueueProblem(
+	colony: ColonyState | undefined,
+	shipName: string,
+): string | null {
+	if (!colony || colony.installations.shipyard <= 0) return "Choose a colony with a shipyard.";
+	const normalized = shipName.trim().toLowerCase();
+	if (!normalized) return "Enter a name for the new ship.";
+	const sameName = (name: string) => name.toLowerCase() === normalized;
+	const occupied =
+		state.bodyMeshes.some((entry) => sameName(entry.data.name)) ||
+		_completedShipbuilds.some((build) => sameName(build.name)) ||
+		[...new Set([colony, ...state.colonies.values()])].some((candidate) =>
+			candidate.shipbuildProjects.some((project) => sameName(project.shipName)),
+		);
+	return occupied ? "That name is already in use by a body, ship or queued build." : null;
+}
+
+function previewYardSlot(
+	colony: ColonyState,
+	totalBp: number,
+	cost: Record<string, number>,
+	queued?: ColonyShipbuildProject,
+) {
+	const resources = { ...colony.stockpile.resources };
+	const bpPerDay = getShipbuildBpPerDay(colony);
+	let aheadBp = 0;
+	let aheadBlocked = false;
+	for (const project of colony.shipbuildProjects) {
+		if (project === queued) break;
+		if (project.paused) continue;
+		aheadBp += Math.max(0, project.totalBp - project.progressBp);
+		for (const [id, amount] of Object.entries(project.resourceCost)) {
+			resources[id] = (resources[id] ?? 0) - amount;
+			if (resources[id] < 0) aheadBlocked = true;
+		}
 	}
-	return true;
+	const materials = Object.entries(cost).map(([id, required]) => ({
+		id,
+		required,
+		shortfall: Math.max(0, required - Math.max(0, resources[id] ?? 0)),
+	}));
+	const startDays = queued?.paused || aheadBlocked || bpPerDay <= 0 ? null : aheadBp / bpPerDay;
+	const finishDays =
+		startDays === null || materials.some((item) => item.shortfall > 0)
+			? null
+			: startDays + totalBp / bpPerDay;
+	return { totalBp, materials, startDays, finishDays, aheadBlocked, bpPerDay };
+}
+
+export function previewShipbuild(colony: ColonyState, design: Pick<ShipDesign, "dryMassKg">) {
+	return previewYardSlot(
+		colony,
+		Math.ceil(design.dryMassKg / SHIPBUILD_KG_PER_BP),
+		computeShipResourceCost(design),
+	);
+}
+
+export function previewQueuedShipbuild(colony: ColonyState, project: ColonyShipbuildProject) {
+	return previewYardSlot(
+		colony,
+		Math.max(0, project.totalBp - project.progressBp),
+		project.resourceCost,
+		project,
+	);
 }
 
 export function addShipbuildProject(
@@ -1450,11 +1002,20 @@ export function addShipbuildProject(
 	shipName: string,
 ): ColonyShipbuildProject | null {
 	const design = state.shipDesigns.get(designId);
-	if (!design) return null;
+	if (!design || design.obsolete || shipbuildQueueProblem(colony, shipName)) return null;
+	shipName = shipName.trim();
+	const { issues } = evaluateDesign(
+		{
+			...design,
+			engineDesign: state.engineDesigns.get(design.engineDesignId),
+		},
+		state.researchedTechs,
+	);
+	if (issues.some((issue) => issue.severity === "block")) return null;
 	const resourceCost = computeShipResourceCost(design);
-	const totalBp = Math.ceil(design.dryMassKg / 50);
+	const totalBp = Math.ceil(design.dryMassKg / SHIPBUILD_KG_PER_BP);
 	const project: ColonyShipbuildProject = {
-		id: `ship-${projectCounter++}`,
+		id: `shipbuild-${state.idCounters.project++}`,
 		designId,
 		shipName,
 		totalBp,
@@ -1481,41 +1042,35 @@ function tickShipbuilding(
 	simDtDays: number,
 	qualities: ColonyQualities,
 ): void {
-	if (!colony.shipbuildProjects || colony.shipbuildProjects.length === 0) return;
 	if (colony.installations.shipyard <= 0) return;
-
 	const project = colony.shipbuildProjects.find((p) => !p.paused);
 	if (!project) return;
 
 	const bpGain =
 		BASE_SHIPBUILD_BP_RATE * colony.installations.shipyard * qualities.shipbuilding * simDtDays;
-	project.progressBp += bpGain;
+	project.progressBp = Math.min(project.totalBp, project.progressBp + bpGain);
+	if (project.progressBp < project.totalBp || !hasResources(colony, project.resourceCost)) return;
+	const design = state.shipDesigns.get(project.designId);
+	if (!design) return;
 
-	if (project.progressBp >= project.totalBp) {
-		// Check resources before completing
-		for (const [resourceId, amount] of Object.entries(project.resourceCost)) {
-			if ((colony.stockpile.resources[resourceId] ?? 0) < amount) {
-				// Stall: not enough resources, cap progress at totalBp
-				project.progressBp = project.totalBp;
-				return;
-			}
-		}
-		// Deduct resources
-		for (const [resourceId, amount] of Object.entries(project.resourceCost)) {
-			colony.stockpile.resources[resourceId] = (colony.stockpile.resources[resourceId] ?? 0) - amount;
-		}
-		_completedShipbuilds.push({
-			designId: project.designId,
-			name: project.shipName,
-			bodyName: colony.bodyName,
-		});
-		colony.shipbuildProjects = colony.shipbuildProjects.filter((p) => p.id !== project.id);
-		pushGameLog("Ship", `${project.shipName} construction complete at ${colony.bodyName}`, {
-			ship: project.shipName,
-			colony: colony.bodyName,
-			date: formatSimDate(state.simTime.days),
-		});
+	for (const [resourceId, amount] of Object.entries(project.resourceCost)) {
+		colony.stockpile.resources[resourceId] -= amount;
 	}
+	const fuelKg =
+		colony.installations.fuelDepot > 0 ? Math.min(colony.stockpile.fuelKg, design.fuelCapacityKg) : 0;
+	colony.stockpile.fuelKg -= fuelKg;
+	_completedShipbuilds.push({
+		fuelKg,
+		designId: project.designId,
+		name: project.shipName,
+		bodyName: colony.bodyName,
+	});
+	cancelShipbuildProject(colony, project.id);
+	pushGameLog("Ship", `${project.shipName} construction complete at ${colony.bodyName}`, {
+		ship: project.shipName,
+		colony: colony.bodyName,
+		date: formatSimDate(state.simTime.days),
+	});
 }
 
 function completeProductionUnit(
@@ -1532,42 +1087,6 @@ function completeProductionUnit(
 	colony.stockpile.flatPacked[project.itemId] =
 		(colony.stockpile.flatPacked[project.itemId] ?? 0) + 1;
 	project.quantityRemaining--;
-}
-
-function tickProductionProject(
-	colony: ColonyState,
-	project: ColonyProductionProject,
-	totalBp: number,
-	totalAllocation: number,
-): void {
-	const def = getProductionDef(project.itemId);
-	if (!def) return;
-	project.progressBp += totalBp * (project.allocationPct / totalAllocation);
-	while (project.quantityRemaining > 0 && project.progressBp >= def.bpCost) {
-		if (!canAffordProduction(colony, project.itemId)) break;
-		completeProductionUnit(colony, project, def);
-	}
-}
-
-function tickProduction(colony: ColonyState, simDtDays: number, qualities: ColonyQualities): void {
-	if (!colony.productionProjects) return;
-	const activeProjects = colony.productionProjects.filter((p) => !p.paused);
-	if (activeProjects.length === 0 || colony.installations.constructionFactory <= 0) return;
-
-	const totalAllocation = activeProjects.reduce((sum, p) => sum + p.allocationPct, 0);
-	if (totalAllocation <= 0) return;
-
-	const totalBp =
-		BASE_CONSTRUCTION_BP_RATE *
-		colony.installations.constructionFactory *
-		qualities.construction *
-		simDtDays;
-
-	for (const project of activeProjects) {
-		tickProductionProject(colony, project, totalBp, totalAllocation);
-	}
-
-	colony.productionProjects = colony.productionProjects.filter((p) => p.quantityRemaining > 0);
 }
 
 export function consumeColonyFuel(bodyName: string, amountKg: number): number {
@@ -1611,134 +1130,129 @@ function tickMining(colony: ColonyState, simDtDays: number, qualities: ColonyQua
 }
 
 function tickResearch(colony: ColonyState, simDtDays: number): void {
-	for (const project of getProjectsForColony(colony.bodyName)) {
-		tickResearchProject(project, simDtDays);
+	for (const project of [...getProjectsForColony(colony.bodyName)]) {
+		tickResearchProject(colony, project, simDtDays);
 	}
 	for (const scientist of getScientistsAtColony(colony.bodyName)) {
 		maybeActivateNextProject(scientist);
 	}
 }
 
-export function computeAcademyProgress(
-	academyCount: number,
-	trainingQuality: number,
-	simDtDays: number,
-): number {
-	return _ACADEMY_BASE_RATE * academyCount * trainingQuality * simDtDays;
+type IndustryProject = ColonyConstructionProject | ColonyProductionProject;
+
+function listIndustryProjects(colony: ColonyState): IndustryProject[] {
+	return [
+		...colony.constructionProjects.filter((project) => project.owner !== "governor"),
+		...colony.productionProjects,
+		...colony.constructionProjects.filter((project) => project.owner === "governor"),
+	];
 }
 
-function createScientistFromAcademy(colony: ColonyState): ScientistState {
-	const index = state.scientists.size;
-	const name = makeScientistName();
-	const id = `sci-${colony.bodyName}-${index}`;
-	const primary = RESEARCH_CATEGORIES[index % RESEARCH_CATEGORIES.length];
-	const secondary = RESEARCH_CATEGORIES[(index + 1) % RESEARCH_CATEGORIES.length];
-	return {
-		id,
-		name,
-		colonyBodyName: colony.bodyName,
-		primaryCategory: primary,
-		secondaryCategory: secondary,
-		activeProjectTechId: null,
-		projectQueue: [],
-		assignedLabs: 0,
-		adminCap: 1,
-		categoryBonuses: { [primary]: 0.1 },
-		completedProjects: [],
-		experienceByCategory: {},
-	};
+export function industryAllocationPct(colony: ColonyState, project: IndustryProject): number {
+	return "owner" in project && project.owner === "governor"
+		? Math.min(project.allocationPct, colony.governorPolicy.allocationCapPct)
+		: project.allocationPct;
 }
 
-function tickAcademyTraining(
-	colony: ColonyState,
-	simDtDays: number,
-	qualities: ColonyQualities,
-): void {
-	if (colony.installations.academy <= 0) return;
-	colony.academyProgress += computeAcademyProgress(
-		colony.installations.academy,
-		qualities.training,
-		simDtDays,
+function industryDef(project: IndustryProject) {
+	return "installationId" in project
+		? getConstructionDef(project.installationId)
+		: getProductionDef(project.itemId);
+}
+
+function industryRemainingBp(colony: ColonyState, project: IndustryProject): number {
+	const def = industryDef(project);
+	if (!def) return 0;
+	let affordable = project.quantityRemaining;
+	for (const [resource, cost] of Object.entries(def.resourceCost ?? {})) {
+		if (cost > 0)
+			affordable = Math.min(
+				affordable,
+				Math.floor((colony.stockpile.resources[resource] ?? 0) / cost),
+			);
+	}
+	return Math.max(0, affordable * def.bpCost - project.progressBp);
+}
+
+export function getIndustryAllocations(colony: ColonyState): Map<string, number> {
+	const projects = listIndustryProjects(colony);
+	const rates = allocateCapacity(
+		projects.map((project) => ({
+			allocationPct: industryAllocationPct(colony, project),
+			paused: project.paused,
+			blocked: !industryCanAfford(colony, project),
+		})),
+		getColonyBuildPointsPerDay(colony),
 	);
-	while (colony.academyProgress >= 1.0) {
-		colony.academyProgress -= 1.0;
-		const scientist = createScientistFromAcademy(colony);
-		state.scientists.set(scientist.id, scientist);
-		scientistCounter++;
-		addCoalescedNotification(
-			"scientist-graduated",
-			`New scientist graduated at ${colony.name}`,
-			colony.bodyName,
-			60_000,
-		);
+	return new Map(projects.map((project, i) => [project.id, rates[i]]));
+}
+
+function industryEta(colony: ColonyState, project: IndustryProject, bpCost: number): number | null {
+	const rate = getIndustryAllocations(colony).get(project.id) ?? 0;
+	return rate > 0
+		? Math.max(0, project.quantityRemaining * bpCost - project.progressBp) / rate
+		: null;
+}
+
+function industryCanAfford(colony: ColonyState, project: IndustryProject): boolean {
+	return "installationId" in project
+		? canAffordConstruction(colony, project.installationId)
+		: canAffordProduction(colony, project.itemId);
+}
+
+function finishIndustryUnit(colony: ColonyState, project: IndustryProject): void {
+	if ("installationId" in project) {
+		const def = getConstructionDef(project.installationId);
+		project.progressBp -= def.bpCost;
+		deductConstructionResources(colony, def);
+		project.quantityRemaining--;
+		colony.installations[INSTALLATION_KEYS[project.installationId]]++;
+		if (project.owner === "governor" && project.quantityRemaining === 0) {
+			const governor = getGovernor(colony, state);
+			if (governor) {
+				const skill = governorSkillFor(project.installationId);
+				governor.skills[skill] = Math.min(0.5, governor.skills[skill] + 0.01);
+				governor.experience++;
+			}
+		}
+	} else {
+		const def = getProductionDef(project.itemId);
+		if (def) completeProductionUnit(colony, project, def);
 	}
 }
 
-function tickConstruction(
-	colony: ColonyState,
-	simDtDays: number,
-	qualities: ColonyQualities,
-): void {
-	const activeProjects = colony.constructionProjects.filter((project) => !project.paused);
-	if (activeProjects.length === 0 || colony.installations.constructionFactory <= 0) return;
-
-	const totalAllocation = activeProjects.reduce((sum, project) => sum + project.allocationPct, 0);
-	if (totalAllocation <= 0) return;
-
-	const totalBp =
+/** Construction and production draw on the same factories, in displayed queue order. */
+function tickIndustry(colony: ColonyState, simDtDays: number, qualities: ColonyQualities): void {
+	const total =
 		BASE_CONSTRUCTION_BP_RATE *
 		colony.installations.constructionFactory *
 		qualities.construction *
 		simDtDays;
-
-	for (const project of activeProjects) {
-		const def = getConstructionDef(project.installationId);
-		project.progressBp += totalBp * (project.allocationPct / totalAllocation);
-
-		while (project.quantityRemaining > 0 && project.progressBp >= def.bpCost) {
-			if (!canAffordConstruction(colony, project.installationId)) break;
-			project.progressBp -= def.bpCost;
-			deductConstructionResources(colony, def);
-			project.quantityRemaining--;
-			switch (project.installationId) {
-				case "construction-factory":
-					colony.installations.constructionFactory++;
-					break;
-				case "repair-yard":
-					colony.installations.repairYard++;
-					break;
-				case "fuel-depot":
-					colony.installations.fuelDepot++;
-					break;
-				case "mine":
-					colony.installations.mine++;
-					break;
-				case "lab":
-					colony.installations.lab++;
-					break;
-				case "academy":
-					colony.installations.academy++;
-					break;
-				case "storage":
-					colony.installations.storage++;
-					break;
-				case "shipyard":
-					colony.installations.shipyard++;
-					break;
-				case "automated-mine":
-					colony.installations.automatedMine++;
-					break;
-				case "mass-driver":
-					colony.installations.massDriver++;
-					break;
-				case "fuel-refinery":
-					colony.installations.fuelRefinery++;
-					break;
-			}
+	let remaining = total;
+	for (const project of listIndustryProjects(colony)) {
+		const def = industryDef(project);
+		if (!def || project.paused || remaining <= 0) continue;
+		// Recheck shared resources after earlier jobs consume their inputs.
+		const maxCapacity = industryRemainingBp(colony, project);
+		const [bp] = allocateCapacity(
+			[{ ...project, allocationPct: industryAllocationPct(colony, project), maxCapacity }],
+			total,
+			remaining,
+		);
+		project.progressBp += bp;
+		remaining -= bp;
+		while (
+			project.quantityRemaining > 0 &&
+			project.progressBp >= def.bpCost &&
+			industryCanAfford(colony, project)
+		) {
+			finishIndustryUnit(colony, project);
 		}
 	}
-
 	colony.constructionProjects = colony.constructionProjects.filter(
+		(project) => project.quantityRemaining > 0,
+	);
+	colony.productionProjects = colony.productionProjects.filter(
 		(project) => project.quantityRemaining > 0,
 	);
 }
@@ -1820,7 +1334,7 @@ function checkColonyWarnings(colony: ColonyState, qualities: ColonyQualities): v
 		);
 	}
 
-	const dailyDrain = computeSupplyDrain(colony.population, state.supplyMultiplier, 1);
+	const dailyDrain = getColonyDailySupplyDrain(colony, state.supplyMultiplier);
 	if (dailyDrain > 0 && colony.stockpile.supplies / dailyDrain < 90) {
 		if (shouldWarn(`${colony.bodyName}:low-supplies`)) {
 			const daysLeft = Math.floor(colony.stockpile.supplies / dailyDrain);
@@ -1928,9 +1442,19 @@ function tickFuelRefinery(
 	colony.stockpile.fuelKg += actualFuel;
 }
 
-function tickSupplyConsumption(colony: ColonyState, simDtDays: number): void {
-	const drain = computeSupplyDrain(colony.population, state.supplyMultiplier, simDtDays);
-	colony.stockpile.supplies = Math.max(0, colony.stockpile.supplies - drain);
+// Integrate the linear supply penalty over the part of a tick below 90 days of stock.
+// Training should not get a different rate just because background ticks are larger.
+function meanTrainingSupplyPenalty(supplies: number, dailyDrain: number, days: number): number {
+	if (dailyDrain <= 0 || days <= 0) return computeSupplyPenalty(supplies, dailyDrain);
+	const start = supplies / dailyDrain;
+	const end = start - days;
+	const ample = Math.max(0, start - Math.max(90, end));
+	const depleted = Math.max(0, Math.min(start, 0) - end);
+	const from = Math.max(0, end);
+	const to = Math.min(90, start);
+	const reduced = Math.max(0, to - from);
+	const reducedPenalty = 0.5 + (from + to) / 360;
+	return (ample + depleted * 0.5 + reduced * reducedPenalty) / days;
 }
 
 export function tickColony(colony: ColonyState, simDtDays: number): void {
@@ -1938,19 +1462,24 @@ export function tickColony(colony: ColonyState, simDtDays: number): void {
 	if (colony.bodyName === "Earth") {
 		colony.stockpile.fuelKg += EARTH_FUEL_RESTOCK_PER_DAY * simDtDays;
 	}
-	tickSupplyConsumption(colony, simDtDays);
+	const supplies = colony.stockpile.supplies;
+	const drain = getColonyDailySupplyDrain(colony, state.supplyMultiplier);
+	colony.stockpile.supplies = Math.max(0, supplies - drain * simDtDays);
+	if (simDtDays > 0) reviewGovernorPolicy(colony);
 	const qualities = computeColonyQualities(colony);
-	tickConstruction(colony, simDtDays, qualities);
-	tickProduction(colony, simDtDays, qualities);
+	if (colony.installations.academy > 0 && simDtDays > 0) {
+		const { schoolBonus, navalBonus } = getAcademyBonuses(colony);
+		const supplyPenalty = meanTrainingSupplyPenalty(supplies, drain, simDtDays);
+		const quality = (1 + schoolBonus) * (1 + navalBonus) * qualities.staffingRatio * supplyPenalty;
+		tickAcademyTraining(colony, simDtDays, quality, schoolBonus);
+	}
+	tickIndustry(colony, simDtDays, qualities);
 	tickShipbuilding(colony, simDtDays, qualities);
 	tickMining(colony, simDtDays, qualities);
 	tickAutomatedMining(colony, simDtDays);
 	tickMassDriver(colony, simDtDays);
 	tickFuelRefinery(colony, simDtDays, qualities);
 	tickResearch(colony, simDtDays);
-	tickAcademyTraining(colony, simDtDays, qualities);
-	routeTransferQueue(colony);
-	settleTransfers(colony);
 	checkColonyWarnings(colony, qualities);
 }
 

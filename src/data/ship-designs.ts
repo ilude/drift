@@ -10,24 +10,75 @@ export interface EngineDesign {
 	accelG: number;
 	ispS: number;
 	massKg: number;
+	/** Drive controls and auxiliaries in transit. Old designs derive this from their specs. */
+	powerDrawMW?: number;
 	isCommercial: boolean;
 }
 
 export interface ShipDesignComponent {
-	componentId: string;
-	count: number;
+	readonly componentId: string;
+	readonly count: number;
 }
 
-export interface ShipDesign {
-	id: string;
+export type DesignRole = "surveyor" | "freighter" | "tanker" | "custom";
+
+export interface ShipDesign extends Readonly<ShipStats> {
+	readonly role?: DesignRole;
+	readonly id: string;
+	readonly name: string;
+	readonly engineDesignId: string;
+	readonly engineCount: number;
+	readonly components: readonly ShipDesignComponent[];
+	readonly familyId: string;
+	readonly parentId: string | null;
+	readonly revision: number;
+	readonly obsolete?: boolean;
+}
+
+export const STARTER_ENGINE = {
+	name: "Kouri Mark I",
+	tierId: "conventional",
+	powerPct: 100,
+	sizeHS: 10,
+};
+
+export const STARTER_HULLS: readonly {
 	name: string;
-	engineDesignId: string;
-	engineCount: number;
-	components: ShipDesignComponent[];
+	role: DesignRole;
+	components: readonly ShipDesignComponent[];
+}[] = [
+	{
+		name: "Explorer",
+		role: "surveyor",
+		components: [
+			{ componentId: "bridge-standard", count: 1 },
+			{ componentId: "reactor-fission", count: 1 },
+			{ componentId: "crew-standard", count: 1 },
+			{ componentId: "fuel-standard", count: 1 },
+			{ componentId: "maint-basic", count: 1 },
+			{ componentId: "sensor-basic", count: 1 },
+		],
+	},
+	{
+		name: "Tanker",
+		role: "tanker",
+		components: [
+			{ componentId: "bridge-standard", count: 1 },
+			{ componentId: "reactor-fission", count: 1 },
+			{ componentId: "crew-small", count: 1 },
+			{ componentId: "fuel-standard", count: 3 },
+			{ componentId: "cargo-standard", count: 2 },
+			{ componentId: "maint-basic", count: 1 },
+		],
+	},
+];
+
+export interface ShipStats {
 	dryMassKg: number;
 	fuelCapacityKg: number;
 	cargoCapacityKg: number;
 	crewCapacity: number;
+	crewRequired: number;
 	maxSupplies: number;
 	sensorMultiplier: number;
 	accelG: number;

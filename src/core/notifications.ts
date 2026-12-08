@@ -3,13 +3,12 @@ import { state } from "./state";
 
 const DEFAULT_COALESCE_WINDOW_MS = 2000;
 
-let nextId = 1;
 let lastNotificationRealTime = 0;
 let lastNotificationType: NotificationType | null = null;
 
 export function addNotification(type: NotificationType, message: string, bodyName?: string): void {
 	const notification: GameNotification = {
-		id: nextId++,
+		id: ++state.idCounters.notification,
 		type,
 		message,
 		simTime: state.simTime.days,
@@ -47,7 +46,9 @@ export function addCoalescedNotification(
 	const withinWindow = now - lastNotificationRealTime <= coalescingWindowMs;
 	const last = state.notifications[state.notifications.length - 1];
 
-	if (withinWindow && last && last.type === type && lastNotificationType === type) {
+	const sameType = withinWindow && last?.type === type && lastNotificationType === type;
+	if (type === "fleet-diverted" && sameType && last.message === message) return;
+	if (sameType && type !== "fleet-diverted") {
 		if (bodyName) {
 			last.message = `${last.message}, ${bodyName}`;
 		} else {
@@ -86,7 +87,6 @@ export function setPauseConfig(type: NotificationType, enabled: boolean): void {
 
 export function clearNotifications(): void {
 	state.notifications = [];
-	nextId = 1;
 	lastNotificationRealTime = 0;
 	lastNotificationType = null;
 }

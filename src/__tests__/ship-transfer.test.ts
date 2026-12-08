@@ -752,6 +752,6 @@ describe("completeTransferState", () => {
 		completeTransferState(ship);
 
 		expect(hook).toHaveBeenCalledOnce();
-		expect(hook).toHaveBeenCalledWith(ship);
+		expect(hook).toHaveBeenCalledWith(ship, "Mars");
 	});
 });

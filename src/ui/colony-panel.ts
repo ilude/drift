@@ -3,17 +3,16 @@ import {
 	addProductionProject,
 	addShipbuildProject,
 	CONSTRUCTION_DEFS,
-	canAffordShipbuild,
 	cancelConstructionProject,
 	cancelProductionProject,
 	cancelShipbuildProject,
 	computeColonyQualities,
 	computeColonyWorkforce,
-	computeShipResourceCost,
+	getAcademyTraining,
 	getColony,
 	getColonyBuildPointsPerDay,
 	getConstructionProjectEtaDays,
-	getProductionBpPerDay,
+	getIndustryAllocations,
 	getProductionDef,
 	getProductionProjectEtaDays,
 	getShipbuildBpPerDay,
@@ -21,13 +20,36 @@ import {
 	PRODUCTION_DEFS,
 	pauseProductionProject,
 	pauseShipbuildProject,
+	previewQueuedShipbuild,
+	previewShipbuild,
 	toggleConstructionProjectPaused,
 } from "../core/colonies";
+import { getGovernorBonuses, previewGovernorDecision } from "../core/governor";
+import { addNotification } from "../core/notifications";
+import {
+	ACADEMY_TRACK_LABELS,
+	ACADEMY_TRACKS,
+	assignAdministrator,
+	boardPersonnel,
+	describeCommandCandidate,
+	describePersonnelDuty,
+	getAdministratorCandidates,
+	getColonyAdministrator,
+	getDeadheadBerths,
+	getFreeResearchLabs,
+	getPersonnelAtColony,
+	getPersonnelTransports,
+	setAcademyTrack,
+} from "../core/personnel";
 import { state } from "../core/state";
+import { formatMass } from "../math/ship-design-calc";
 import type {
+	AcademyTrack,
 	ColonyConstructionProject,
 	ColonyProductionProject,
 	ColonyShipbuildProject,
+	ColonyState,
+	GovernorPolicy,
 	PlanetEntry,
 	ShipDesign,
 } from "../types";
@@ -50,8 +72,8 @@ function renderOverview(entry: PlanetEntry): string {
 			<div class="colony-card"><span class="colony-card-label">Population</span><span class="colony-card-value">${colony.population.toLocaleString()}</span></div>
 			<div class="colony-card"><span class="colony-card-label">Workforce</span><span class="colony-card-value">${workforce.usedWorkers.toLocaleString()} / ${workforce.availableWorkers.toLocaleString()}</span></div>
 			<div class="colony-card"><span class="colony-card-label">Staffing</span><span class="colony-card-value">${formatPercent(workforce.staffingRatio)}</span></div>
-			<div class="colony-card"><span class="colony-card-label">Construction</span><span class="colony-card-value">${formatPercent(qualities.construction)}</span></div>
-			<div class="colony-card"><span class="colony-card-label">Research</span><span class="colony-card-value">${formatPercent(qualities.research)}</span></div>
+			<div class="colony-card"><span class="colony-card-label">Construction</span><span class="colony-card-value" id="colony-construction-quality">${formatPercent(qualities.construction)}</span></div>
+			<div class="colony-card"><span class="colony-card-label">Research</span><span class="colony-card-value" id="colony-research-quality">${formatPercent(qualities.research)}</span></div>
 			<div class="colony-card"><span class="colony-card-label">Survey Speed</span><span class="colony-card-value">x${(1 / getSurveySpeedMultiplier()).toFixed(2)}</span></div>
 		</div>
 		<div class="colony-stockpile">
@@ -59,16 +81,333 @@ function renderOverview(entry: PlanetEntry): string {
 			<div class="info-row"><span class="info-label">Fuel</span><span>${Math.round(colony.stockpile.fuelKg).toLocaleString()} kg</span></div>
 			<div class="info-row"><span class="info-label">Supplies</span><span>${Math.round(colony.stockpile.supplies).toLocaleString()} MSP</span></div>
 			<div class="info-row"><span class="info-label">Research Generated</span><span>${Math.floor(colony.researchPoints).toLocaleString()} RP</span></div>
-			<div class="info-row"><span class="info-label">Installations</span><span>CF ${colony.installations.constructionFactory} | Mines ${colony.installations.mine} | Labs ${colony.installations.lab} | Yards ${colony.installations.shipyard}</span></div>
+			<div class="info-row"><span class="info-label">Installations</span><span>CF ${colony.installations.constructionFactory} | Mines ${colony.installations.mine} | Yards ${colony.installations.shipyard}</span></div>
 		</div>
 	`;
 }
 
-function renderProjectRow(
-	project: ColonyConstructionProject,
-	bpPerDay: number,
-	totalAllocationPct: number,
+function renderInstitutions(): string {
+	return `
+		<div class="colony-stockpile">
+			<div class="colony-subheader">Education &amp; Research</div>
+			<div class="info-row"><span class="info-label">Schools</span><span id="colony-school-count"></span></div>
+			<div class="info-row"><label class="info-label" for="colony-academy-track">Academies</label>
+				<div><span id="colony-academy-count"></span>
+				<select id="colony-academy-track" title="Changing the track restarts graduation progress">
+					${ACADEMY_TRACKS.map((track) => `<option value="${track}">${ACADEMY_TRACK_LABELS[track]}</option>`).join("")}
+				</select></div>
+			</div>
+			<div class="info-row"><progress id="colony-academy-progress" max="1" value="0" aria-label="Graduation progress"></progress> <span id="colony-academy-eta"></span></div>
+			<div class="colony-project-meta" id="colony-academy-warning" role="status"></div>
+			<div class="colony-project-meta" id="colony-training-quality"></div>
+			<div class="info-row"><span class="info-label">Research Labs</span><span id="colony-research-labs"></span></div>
+			<div class="colony-subheader">Personnel at Colony</div>
+			<div class="colony-project-meta" id="colony-personnel-summary"></div>
+			<div id="colony-personnel-transport"></div>
+		</div>
+	`;
+}
+
+const GOVERNOR_DOMAINS = {
+	construction: "Construction",
+	mining: "Mining/Fuel",
+	infrastructure: "Infrastructure",
+	education: "Schools/Academies",
+} satisfies Record<keyof GovernorPolicy["domains"], string>;
+
+function renderGovernorCard(): string {
+	return `
+		<div class="colony-card">
+			<div class="info-row"><label for="colony-admin-select">Governor</label>
+				<div><select id="colony-admin-select"></select> <button type="button" class="ctrl-btn" id="colony-admin-auto">Auto-fill</button></div>
+			</div>
+			<div class="effect-chips" id="governor-effects"></div>
+			<div class="colony-subheader">Auto-Build Policy</div>
+			<label><input type="checkbox" id="governor-enabled"> Enable Auto-Build</label>
+			<div id="governor-domains">${Object.entries(GOVERNOR_DOMAINS)
+				.map(
+					([domain, label]) =>
+						`<label><input type="checkbox" id="governor-domain-${domain}"> ${label}</label>`,
+				)
+				.join(" ")}</div>
+			<div class="info-row"><label for="governor-cap">Max share of factory output (%)</label><input type="number" id="governor-cap" min="0" max="100" step="1"></div>
+			<div class="colony-help">Passive bonuses apply even with Auto-Build off. Player jobs always go first. Turning automation off keeps queued jobs available to pause or cancel.</div>
+			<button type="button" class="ctrl-btn" id="governor-preview-button">Preview Next Action</button>
+			<div class="colony-project-meta" id="governor-preview" role="status"></div>
+			<div class="colony-subheader">Governor Decision Log</div>
+			<div class="colony-project-meta" id="governor-log"></div>
+		</div>
+	`;
+}
+
+function bindGovernorPolicy(bodyName: string): void {
+	const getLivePolicy = () => state.colonies.get(bodyName)?.governorPolicy;
+	const policy = getLivePolicy();
+	if (!policy) return;
+	bindGovernorCheckbox("governor-enabled", policy.enabled, (value) => {
+		const live = getLivePolicy();
+		if (live) live.enabled = value;
+	});
+	for (const domain of Object.keys(GOVERNOR_DOMAINS) as (keyof GovernorPolicy["domains"])[]) {
+		bindGovernorCheckbox(`governor-domain-${domain}`, policy.domains[domain], (value) => {
+			const live = getLivePolicy();
+			if (live) live.domains[domain] = value;
+		});
+	}
+	const cap = document.querySelector<HTMLInputElement>("#governor-cap");
+	if (cap) {
+		cap.value = String(policy.allocationCapPct);
+		cap.onchange = () => {
+			const colony = state.colonies.get(bodyName);
+			if (!colony) return;
+			const live = colony.governorPolicy;
+			if (Number.isFinite(cap.valueAsNumber))
+				live.allocationCapPct = Math.min(100, Math.max(0, Math.round(cap.valueAsNumber)));
+			cap.value = String(live.allocationCapPct);
+			refreshColonyInstitutions(colony, true);
+		};
+	}
+	const button = document.getElementById("governor-preview-button");
+	if (button)
+		button.onclick = () => {
+			const colony = state.colonies.get(bodyName);
+			const preview = document.getElementById("governor-preview");
+			if (!colony || !preview) return;
+			const { decision, reason } = previewGovernorDecision(colony, state);
+			const installation = CONSTRUCTION_DEFS.find((def) => def.id === decision?.installationType);
+			preview.textContent = decision
+				? `${installation?.name ?? decision.installationType} × ${decision.quantity} at up to ${decision.allocationPct}% industry. ${reason}`
+				: reason;
+		};
+}
+
+function bindGovernorCheckbox(id: string, value: boolean, update: (value: boolean) => void): void {
+	const input = document.querySelector<HTMLInputElement>(`#${id}`);
+	if (!input) return;
+	input.checked = value;
+	input.onchange = () => update(input.checked);
+}
+
+function refreshGovernorSummary(colony: ColonyState): void {
+	const effects = document.getElementById("governor-effects");
+	const { construction, logistics, science } = getGovernorBonuses(colony, state);
+	const labels = getColonyAdministrator(colony.bodyName)
+		? [
+				`+${formatPercent(construction)} Construction and shipbuilding`,
+				`+${formatPercent(logistics)} Logistics (mining, repair and refueling)`,
+				`+${formatPercent(science)} Research output`,
+			]
+		: ["Vacant · no quality bonuses"];
+	const key = labels.join("|");
+	if (effects && effects.dataset.labels !== key) {
+		effects.dataset.labels = key;
+		effects.replaceChildren(
+			...labels.map((label) => {
+				const chip = document.createElement("span");
+				chip.textContent = label;
+				return chip;
+			}),
+		);
+	}
+	const log = document.getElementById("governor-log");
+	if (log) {
+		const message =
+			[...colony.governorPolicy.log]
+				.reverse()
+				.map(({ day, action, reason }) => `Day ${Math.floor(day)}: ${action}. ${reason}`)
+				.join("\n") || "No reviews yet.";
+		if (log.textContent !== message) log.textContent = message;
+	}
+}
+
+function refreshAdministrator(bodyName: string): void {
+	const select = document.querySelector<HTMLSelectElement>("#colony-admin-select");
+	const auto = document.querySelector<HTMLButtonElement>("#colony-admin-auto");
+	if (!select || !auto) return;
+	const current = getColonyAdministrator(bodyName);
+	const available = getAdministratorCandidates(bodyName);
+	const choices = current ? [current, ...available] : available;
+	const key = JSON.stringify(choices.map((person) => [person.id, describeCommandCandidate(person)]));
+	if (select.dataset.choices !== key) {
+		select.replaceChildren(
+			new Option("Vacant", ""),
+			...choices.map((person) => new Option(describeCommandCandidate(person), person.id)),
+		);
+		select.dataset.choices = key;
+	}
+	select.value = current?.id ?? "";
+	select.disabled = choices.length === 0;
+	auto.disabled = !!current || available.length === 0;
+	select.onchange = () => {
+		assignAdministrator(bodyName, select.value || null);
+		const colony = state.colonies.get(bodyName);
+		if (colony) refreshColonyInstitutions(colony, true);
+	};
+	auto.onclick = () => {
+		const best = getAdministratorCandidates(bodyName)[0];
+		if (!getColonyAdministrator(bodyName) && best) assignAdministrator(bodyName, best.id);
+		const colony = state.colonies.get(bodyName);
+		if (colony) refreshColonyInstitutions(colony, true);
+	};
+}
+
+function refreshPersonnelTransport(
+	bodyName: string,
+	roster: ReturnType<typeof getPersonnelAtColony>,
+): void {
+	const block = document.getElementById("colony-personnel-transport");
+	if (!block) return;
+	const destinations = [...state.colonies.values()].filter((other) => other.bodyName !== bodyName);
+	if (destinations.length === 0) {
+		block.replaceChildren();
+		delete block.dataset.choices;
+		return;
+	}
+	const ships = getPersonnelTransports(bodyName);
+	const groups = [
+		["Scientists", roster.scientists],
+		["Officers", roster.officers],
+		["Administrators", roster.administrators],
+	] as const;
+	const people = groups.flatMap(([, group]) => [...group]);
+	const key = JSON.stringify([
+		people.map((person) => [person.id, describePersonnelDuty(person)]),
+		ships.map((ship) => [ship.id, getDeadheadBerths(ship)]),
+		destinations.map((other) => other.bodyName),
+	]);
+	if (block.dataset.choices === key) return;
+	block.dataset.choices = key;
+	block.innerHTML = `
+		<div class="colony-subheader">Personnel Transfers</div>
+		${
+			people.length && ships.length
+				? `
+			<form class="colony-form">
+				<select name="person" aria-label="Passenger">${groups
+					.filter(([, group]) => group.length)
+					.map(
+						([role, group]) =>
+							`<optgroup label="${role}">${group.map((person) => `<option value="${escapeHtml(person.id)}">${escapeHtml(person.name)} · ${escapeHtml(describePersonnelDuty(person))}</option>`).join("")}</optgroup>`,
+					)
+					.join("")}</select>
+				<select name="transport" aria-label="Transport ship">${ships.map((ship) => `<option value="${escapeHtml(ship.id)}">${escapeHtml(ship.data.name)} (${getDeadheadBerths(ship)} free)</option>`).join("")}</select>
+				<select name="destination" aria-label="Destination colony">${destinations.map((other) => `<option value="${escapeHtml(other.bodyName)}">${escapeHtml(other.name)}</option>`).join("")}</select>
+				<button type="submit" class="ctrl-btn">Board ship</button>
+				<div class="colony-project-meta">Boarding releases current duties. Send the ship to the destination to disembark.</div>
+			</form>`
+				: `<div class="colony-project-meta">${people.length ? "No ships with free passenger berths at this colony." : "No local personnel to transfer."}</div>`
+		}
+	`;
+	const form = block.querySelector("form");
+	form?.addEventListener("submit", (event) => {
+		event.preventDefault();
+		const data = new FormData(form);
+		const colony = state.colonies.get(bodyName);
+		if (!colony) return;
+		const ship = getPersonnelTransports(bodyName).find(
+			(candidate) => candidate.id === data.get("transport"),
+		);
+		const person = data.get("person");
+		const destination = data.get("destination");
+		if (
+			!ship ||
+			typeof person !== "string" ||
+			typeof destination !== "string" ||
+			!boardPersonnel(person, ship, destination)
+		) {
+			addNotification("info", "Unable to board. Check port, assignment and free berths.");
+		}
+		refreshColonyInstitutions(colony, true);
+	});
+}
+
+let lastInstitutionRefresh = 0;
+
+export function refreshColonyInstitutions(colony: ColonyState, force = false): void {
+	const now = performance.now();
+	if (!force && now - lastInstitutionRefresh < 250) return;
+	lastInstitutionRefresh = now;
+	const { school, academy, lab } = colony.installations;
+	const training = getAcademyTraining(colony);
+	const roster = getPersonnelAtColony(colony.bodyName);
+	const summary = (label: string, total: number, assigned: number) =>
+		`${label} ${total} (${total - assigned} idle, ${assigned} assigned)`;
+	const textById = {
+		"colony-school-count": String(school),
+		"colony-academy-count": String(academy),
+		"colony-academy-eta":
+			training.daysRemaining === null
+				? academy
+					? "Training paused"
+					: "No academy"
+				: `${formatPercent(colony.academyProgress)} · ${Math.ceil(training.daysRemaining)} days to graduate at current rate`,
+		"colony-academy-warning":
+			academy > 0 && colony.academyProgress > 0
+				? "Switching tracks resets current graduation progress."
+				: "",
+		"colony-training-quality": `School +${formatPercent(training.schoolBonus)} speed & starting skills · Shipyard / repair yard +${formatPercent(training.navalBonus)} Naval speed · Effective ${formatPercent(training.quality)}`,
+		"colony-research-labs": `${lab} (${getFreeResearchLabs(colony)} free)`,
+		"colony-personnel-summary": [
+			summary(
+				"Scientists",
+				roster.scientists.length,
+				roster.scientists.filter((person) => person.activeProjectTechId || person.assignedLabs > 0)
+					.length,
+			),
+			summary(
+				"Officers",
+				roster.officers.length,
+				roster.officers.filter((person) => person.assignment).length,
+			),
+			summary(
+				"Administrators",
+				roster.administrators.length,
+				roster.administrators.filter((person) => person.assignment).length,
+			),
+		].join(" · "),
+	};
+	for (const [id, value] of Object.entries(textById)) {
+		const node = document.getElementById(id);
+		if (node && node.textContent !== value) node.textContent = value;
+	}
+	const progress = document.querySelector<HTMLProgressElement>("#colony-academy-progress");
+	if (progress) progress.value = colony.academyProgress;
+	const track = document.querySelector<HTMLSelectElement>("#colony-academy-track");
+	if (track) {
+		track.disabled = academy === 0;
+		track.value = colony.academyTrack;
+		const bodyName = colony.bodyName;
+		track.onchange = () => {
+			const live = state.colonies.get(bodyName);
+			if (!live) return;
+			const value = ACADEMY_TRACKS.find((item): item is AcademyTrack => item === track.value);
+			if (
+				value &&
+				value !== live.academyTrack &&
+				(live.academyProgress <= 0 ||
+					window.confirm("Switch academy tracks? Current graduation progress will be lost."))
+			)
+				setAcademyTrack(live, value);
+			refreshColonyInstitutions(live, true);
+		};
+	}
+	refreshAdministrator(colony.bodyName);
+	refreshGovernorSummary(colony);
+	refreshConstruction(colony);
+	refreshPersonnelTransport(colony.bodyName, roster);
+	refreshShipyardReadout(colony);
+}
+
+function industryShareLabel(
+	colony: ColonyState,
+	project: ColonyConstructionProject | ColonyProductionProject,
 ): string {
+	const total = getColonyBuildPointsPerDay(colony);
+	const used = getIndustryAllocations(colony).get(project.id) ?? 0;
+	return `${total > 0 ? formatPercent(used / total) : "0%"} effective (req ${project.allocationPct}%)`;
+}
+
+function renderProjectRow(project: ColonyConstructionProject, colony: ColonyState): string {
 	const def = CONSTRUCTION_DEFS.find((item) => item.id === project.installationId);
 	const percentDone =
 		project.totalQuantity <= 0
@@ -76,15 +415,13 @@ function renderProjectRow(
 			: Math.round(
 					((project.totalQuantity - project.quantityRemaining) / project.totalQuantity) * 100,
 				);
-	const etaDays = project.paused
-		? null
-		: getConstructionProjectEtaDays(project, bpPerDay, totalAllocationPct);
+	const etaDays = getConstructionProjectEtaDays(colony, project);
 	const etaText = project.paused ? "Paused" : etaDays === null ? "—" : `${Math.ceil(etaDays)} days`;
 	return `
 		<div class="colony-project">
 			<div>
-				<div class="colony-project-title">${def?.name ?? project.installationId} × ${project.quantityRemaining}</div>
-				<div class="colony-project-meta">${project.allocationPct}% industry • ${percentDone}% complete • ETA: ${etaText}</div>
+				<div class="colony-project-title">${def?.name ?? project.installationId} × ${project.quantityRemaining}${project.owner === "governor" ? ' <span class="gov-badge">Gov</span>' : ""}</div>
+				<div class="colony-project-meta">${industryShareLabel(colony, project)} • ${percentDone}% complete • ETA: ${etaText}</div>
 			</div>
 			<div class="colony-project-actions">
 				<button type="button" class="ctrl-btn colony-project-toggle" data-project-id="${project.id}">${project.paused ? "Resume" : "Pause"}</button>
@@ -94,25 +431,16 @@ function renderProjectRow(
 	`;
 }
 
-function renderConstruction(entry: PlanetEntry): string {
-	const [colony, found] = getColony(entry.data.name);
-	if (!found) return "";
-
+function renderIndustryCapacity(colony: ColonyState): string {
 	const bpPerDay = getColonyBuildPointsPerDay(colony);
-	const totalAllocationPct = colony.constructionProjects.reduce(
-		(sum, p) => sum + (p.paused ? 0 : p.allocationPct),
+	const allocatedBpPerDay = [...getIndustryAllocations(colony).values()].reduce(
+		(sum, rate) => sum + rate,
 		0,
 	);
-	const allocatedBpPerDay = (bpPerDay * Math.min(totalAllocationPct, 100)) / 100;
-	const freeBpPerDay = bpPerDay - allocatedBpPerDay;
-	const barPct = Math.min(100, Math.round(totalAllocationPct));
+	const freeBpPerDay = Math.max(0, bpPerDay - allocatedBpPerDay);
+	const barPct = bpPerDay > 0 ? Math.round((100 * allocatedBpPerDay) / bpPerDay) : 0;
 
-	const overAllocWarning =
-		totalAllocationPct > 100
-			? `<div class="colony-warn">⚠ Total allocation ${Math.round(totalAllocationPct)}% — projects share capacity proportionally</div>`
-			: "";
-
-	const capacityBar = `
+	return `
 		<div class="colony-capacity">
 			<div class="colony-capacity-stats">
 				<span>Total: <b>${bpPerDay.toFixed(1)} BP/day</b></span>
@@ -123,24 +451,46 @@ function renderConstruction(entry: PlanetEntry): string {
 				<div class="colony-capacity-bar-fill" style="width:${barPct}%"></div>
 			</div>
 		</div>
-		${overAllocWarning}
 	`;
+}
 
+function renderConstructionQueue(colony: ColonyState): string {
+	return colony.constructionProjects.length === 0
+		? '<div class="colony-empty">No construction projects queued.</div>'
+		: colony.constructionProjects.map((project) => renderProjectRow(project, colony)).join("");
+}
+
+function updateMarkup(element: HTMLElement, markup: string): void {
+	if (element.dataset.markup === markup) return;
+	element.innerHTML = markup;
+	element.dataset.markup = markup;
+}
+
+function refreshConstruction(colony: ColonyState): void {
+	for (const [id, markup] of [
+		["colony-construction-queue", renderConstructionQueue(colony)],
+		["colony-production-queue", renderProductionQueue(colony)],
+		["colony-industry-capacity", renderIndustryCapacity(colony)],
+	]) {
+		const container = document.getElementById(id);
+		if (container) updateMarkup(container, markup);
+	}
+	const qualities = computeColonyQualities(colony);
+	const build = document.getElementById("colony-construction-quality");
+	const research = document.getElementById("colony-research-quality");
+	if (build) build.textContent = formatPercent(qualities.construction);
+	if (research) research.textContent = formatPercent(qualities.research);
+}
+
+function renderConstruction(): string {
 	const options = CONSTRUCTION_DEFS.map(
 		(def) => `<option value="${def.id}">${def.name} (${def.bpCost} BP)</option>`,
 	).join("");
 
-	const projects =
-		colony.constructionProjects.length === 0
-			? `<div class="colony-empty">No construction projects queued.</div>`
-			: colony.constructionProjects
-					.map((p) => renderProjectRow(p, bpPerDay, totalAllocationPct))
-					.join("");
-
 	return `
 		<div class="colony-section-block">
 			<div class="colony-subheader">Industry</div>
-			${capacityBar}
+			<div id="colony-industry-capacity"></div>
 			<div class="colony-form">
 				<select id="colony-build-installation">${options}</select>
 				<input id="colony-build-qty" type="number" min="1" max="99" value="1">
@@ -153,17 +503,14 @@ function renderConstruction(entry: PlanetEntry): string {
 				</select>
 				<button type="button" class="ctrl-btn" id="colony-build-add">Add Project</button>
 			</div>
-			<div class="colony-help">Build points are shared across all active projects by allocation percent.</div>
-			<div class="colony-project-list">${projects}</div>
+			<div class="colony-help" id="colony-build-description"></div>
+			<div class="colony-help">Jobs claim up to their requested share in queue order, player construction and production first. Paused or blocked jobs claim nothing.</div>
+			<div id="colony-construction-queue" class="colony-project-list"></div>
 		</div>
 	`;
 }
 
-function renderProductionRow(
-	project: ColonyProductionProject,
-	bpPerDay: number,
-	totalAllocationPct: number,
-): string {
+function renderProductionRow(project: ColonyProductionProject, colony: ColonyState): string {
 	const def = getProductionDef(project.itemId);
 	const percentDone =
 		project.totalQuantity <= 0
@@ -171,15 +518,13 @@ function renderProductionRow(
 			: Math.round(
 					((project.totalQuantity - project.quantityRemaining) / project.totalQuantity) * 100,
 				);
-	const etaDays = project.paused
-		? null
-		: getProductionProjectEtaDays(project, bpPerDay, totalAllocationPct);
+	const etaDays = getProductionProjectEtaDays(colony, project);
 	const etaText = project.paused ? "Paused" : etaDays === null ? "—" : `${Math.ceil(etaDays)} days`;
 	return `
 		<div class="colony-project">
 			<div>
 				<div class="colony-project-title">${def?.name ?? project.itemId} × ${project.quantityRemaining}</div>
-				<div class="colony-project-meta">${project.allocationPct}% industry • ${percentDone}% complete • ETA: ${etaText}</div>
+				<div class="colony-project-meta">${industryShareLabel(colony, project)} • ${percentDone}% complete • ETA: ${etaText}</div>
 			</div>
 			<div class="colony-project-actions">
 				<button type="button" class="ctrl-btn colony-prod-toggle" data-project-id="${project.id}">${project.paused ? "Resume" : "Pause"}</button>
@@ -189,34 +534,22 @@ function renderProductionRow(
 	`;
 }
 
-function renderProduction(entry: PlanetEntry): string {
-	const [colony, found] = getColony(entry.data.name);
-	if (!found) return "";
-	if (colony.installations.constructionFactory <= 0) return "";
+function renderProductionQueue(colony: ColonyState): string {
+	return colony.productionProjects.length
+		? colony.productionProjects.map((p) => renderProductionRow(p, colony)).join("")
+		: '<div class="colony-empty">No production projects queued.</div>';
+}
 
-	const bpPerDay = getProductionBpPerDay(colony);
-	const totalAllocationPct = (colony.productionProjects ?? []).reduce(
-		(sum, p) => sum + (p.paused ? 0 : p.allocationPct),
-		0,
-	);
+function renderProduction(colony: ColonyState): string {
+	if (colony.installations.constructionFactory <= 0) return "";
 
 	const options = PRODUCTION_DEFS.map(
 		(def) => `<option value="${def.id}">${def.name} (${def.bpCost} BP)</option>`,
 	).join("");
 
-	const projects =
-		(colony.productionProjects ?? []).length === 0
-			? `<div class="colony-empty">No production projects queued.</div>`
-			: (colony.productionProjects ?? [])
-					.map((p) => renderProductionRow(p, bpPerDay, totalAllocationPct))
-					.join("");
-
 	return `
 		<div class="colony-section-block">
 			<div class="colony-subheader">Production</div>
-			<div class="colony-capacity-stats" style="margin-bottom:6px">
-				<span>Capacity: <b>${bpPerDay.toFixed(1)} BP/day</b></span>
-			</div>
 			<div class="colony-form">
 				<select id="colony-prod-item">${options}</select>
 				<input id="colony-prod-qty" type="number" min="1" max="99" value="1">
@@ -229,39 +562,44 @@ function renderProduction(entry: PlanetEntry): string {
 				</select>
 				<button type="button" class="ctrl-btn" id="colony-prod-add">Add Project</button>
 			</div>
-			<div class="colony-project-list">${projects}</div>
+			<div id="colony-production-queue" class="colony-project-list"></div>
 		</div>
 	`;
 }
 
-function formatResourceCost(cost: Record<string, number>, stock: Record<string, number>): string {
-	return Object.entries(cost)
-		.map(([id, amount]) => {
-			const have = Math.floor(stock[id] ?? 0);
-			const canAfford = have >= amount;
-			const cls = canAfford ? "colony-cost-ok" : "colony-cost-short";
-			return `<span class="${cls}">${id} ${amount.toLocaleString()} (${have.toLocaleString()})</span>`;
-		})
+function yardFinishLabel(preview: ReturnType<typeof previewShipbuild>): string {
+	if (preview.aheadBlocked) return "Blocked by a build ahead";
+	if (preview.materials.some((item) => item.shortfall > 0)) return "Waiting for materials";
+	return preview.finishDays === null ? "No build capacity" : `${preview.finishDays.toFixed(2)} d`;
+}
+
+function renderYardPreview(colony: ColonyState, design: ShipDesign): string {
+	const preview = previewShipbuild(colony, design);
+	const cost = preview.materials
+		.map(
+			({ id, required, shortfall }) =>
+				`<span class="${shortfall ? "colony-cost-short" : "colony-cost-ok"}">${id} ${required.toLocaleString()}${shortfall ? ` (${shortfall.toLocaleString()} short)` : ""}</span>`,
+		)
 		.join(" ");
+	return `<div class="colony-cost-preview">
+		<span>Cost after earlier builds: </span>${cost}
+		<span> · Build: ${preview.totalBp} BP · ETA: ${yardFinishLabel(preview)}</span>
+	</div>`;
 }
 
 function renderShipbuildRow(
 	project: ColonyShipbuildProject,
-	bpPerDay: number,
+	colony: ColonyState,
 	designName: string,
 ): string {
 	const pct = project.totalBp <= 0 ? 0 : Math.round((project.progressBp / project.totalBp) * 100);
-	const remaining = Math.max(0, project.totalBp - project.progressBp);
-	const etaText =
-		project.paused || bpPerDay <= 0
-			? project.paused
-				? "Paused"
-				: "—"
-			: `${Math.ceil(remaining / bpPerDay)} days`;
+	const etaText = project.paused
+		? "Paused"
+		: yardFinishLabel(previewQueuedShipbuild(colony, project));
 	return `
 		<div class="colony-project">
 			<div style="flex:1">
-				<div class="colony-project-title">${project.shipName} <span style="color:#6a8a6a">(${designName})</span></div>
+				<div class="colony-project-title">${escapeHtml(project.shipName)} <span style="color:#6a8a6a">(${escapeHtml(designName)})</span></div>
 				<div class="colony-project-meta">${pct}% complete • ETA: ${etaText}</div>
 				<div class="colony-project-bar-track" style="height:4px;background:#1a2a1a;border-radius:2px;margin-top:4px">
 					<div style="width:${pct}%;height:100%;background:#446644;border-radius:2px"></div>
@@ -276,75 +614,95 @@ function renderShipbuildRow(
 }
 
 function getDesignDisplayName(design: ShipDesign): string {
-	const massT = Math.round(design.dryMassKg / 1000);
+	const mass = formatMass(design.dryMassKg);
 	const accel = design.accelG.toFixed(3);
-	const cargo =
-		design.cargoCapacityKg > 0 ? ` · ${Math.round(design.cargoCapacityKg / 1000)}t cargo` : "";
-	return `${design.name} (${massT}t · ${accel}G${cargo})`;
+	const cargo = design.cargoCapacityKg > 0 ? ` · ${formatMass(design.cargoCapacityKg)} cargo` : "";
+	return `${design.name} v${design.revision} (${mass} · ${accel}G${cargo})`;
 }
 
-function generateShipName(designName: string, existingCount: number): string {
-	const num = String(existingCount + 1).padStart(3, "0");
-	return `ISS ${designName}-${num}`;
+function escapeHtml(value: string): string {
+	return value
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;");
 }
 
-function renderShipyard(entry: PlanetEntry): string {
-	const [colony, found] = getColony(entry.data.name);
-	if (!found || colony.installations.shipyard <= 0) return "";
+function generateShipName(designName: string): string {
+	const used = new Set(state.bodyMeshes.map((entry) => entry.data.name.toLowerCase()));
+	for (const colony of state.colonies.values()) {
+		for (const project of colony.shipbuildProjects) used.add(project.shipName.toLowerCase());
+	}
+	for (let i = 1; ; i++) {
+		const name = `ISS ${designName}-${String(i).padStart(3, "0")}`;
+		if (!used.has(name.toLowerCase())) return name;
+	}
+}
+
+function renderShipyardQueue(colony: ColonyState): string {
+	return colony.shipbuildProjects.length === 0
+		? `<div class="colony-empty">No ships under construction.</div>`
+		: colony.shipbuildProjects
+				.map((p) => {
+					const design = state.shipDesigns.get(p.designId);
+					return renderShipbuildRow(
+						p,
+						colony,
+						design ? `${design.name} v${design.revision}` : "Unknown design",
+					);
+				})
+				.join("");
+}
+
+function refreshShipyardReadout(colony: ColonyState): void {
+	const yard = document.getElementById("colony-shipyard");
+	if (!yard) return;
+	const capacity = document.getElementById("colony-ship-capacity");
+	if (!capacity && colony.installations.shipyard > 0) {
+		refreshColonyShipyard(colony.bodyName);
+		return;
+	}
+	if (capacity) capacity.textContent = `${getShipbuildBpPerDay(colony).toFixed(1)} BP/day`;
+	const designId = document.querySelector<HTMLSelectElement>("#colony-ship-design")?.value ?? "";
+	const design = state.shipDesigns.get(designId);
+	const queue = document.getElementById("colony-ship-queue");
+	const cost = document.getElementById("colony-ship-cost");
+	if (queue) updateMarkup(queue, renderShipyardQueue(colony));
+	if (cost) updateMarkup(cost, design ? renderYardPreview(colony, design) : "");
+}
+
+function renderShipyard(colony: ColonyState): string {
+	if (colony.installations.shipyard <= 0) return "";
 
 	const bpPerDay = getShipbuildBpPerDay(colony);
-	const designs = Array.from(state.shipDesigns.values());
+	const designs = Array.from(state.shipDesigns.values()).filter((design) => !design.obsolete);
 
 	const designOptions =
 		designs.length === 0
 			? `<option value="">No designs available</option>`
-			: designs.map((d) => `<option value="${d.id}">${getDesignDisplayName(d)}</option>`).join("");
+			: designs
+					.map(
+						(d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(getDesignDisplayName(d))}</option>`,
+					)
+					.join("");
 
 	const firstDesign = designs[0];
-	let costPreview = "";
-	let defaultShipName = "";
-	if (firstDesign) {
-		const cost = computeShipResourceCost(firstDesign);
-		const affordable = canAffordShipbuild(colony, firstDesign);
-		const costHtml = formatResourceCost(cost, colony.stockpile.resources);
-		const totalBp = Math.ceil(firstDesign.dryMassKg / 50);
-		const etaDays = bpPerDay > 0 ? Math.ceil(totalBp / bpPerDay) : null;
-		const etaText = etaDays === null ? "—" : `${etaDays} days`;
-		costPreview = `
-			<div class="colony-cost-preview ${affordable ? "" : "colony-cost-unaffordable"}">
-				<span style="color:#8a9a8a;font-size:10px">Cost: </span>${costHtml}
-				<span style="color:#6a8a6a;font-size:10px;margin-left:6px">Build: ${totalBp} BP · ETA: ${etaText}</span>
-			</div>
-		`;
-		const existingCount = colony.shipbuildProjects.filter(
-			(p) => state.shipDesigns.get(p.designId)?.name === firstDesign.name,
-		).length;
-		defaultShipName = generateShipName(firstDesign.name, existingCount);
-	}
-
-	const projects =
-		(colony.shipbuildProjects ?? []).length === 0
-			? `<div class="colony-empty">No ships under construction.</div>`
-			: (colony.shipbuildProjects ?? [])
-					.map((p) => {
-						const design = state.shipDesigns.get(p.designId);
-						return renderShipbuildRow(p, bpPerDay, design?.name ?? p.designId);
-					})
-					.join("");
+	const costPreview = firstDesign ? renderYardPreview(colony, firstDesign) : "";
+	const defaultShipName = firstDesign ? generateShipName(firstDesign.name) : "";
 
 	return `
 		<div class="colony-section-block">
 			<div class="colony-subheader">Shipyard</div>
 			<div class="colony-capacity-stats" style="margin-bottom:6px">
-				<span>Capacity: <b>${bpPerDay.toFixed(1)} BP/day</b></span>
+				<span>Capacity: <b id="colony-ship-capacity">${bpPerDay.toFixed(1)} BP/day</b></span>
 			</div>
 			<div class="colony-form">
 				<select id="colony-ship-design" style="flex:1">${designOptions}</select>
-				<input id="colony-ship-name" type="text" placeholder="Ship name" style="width:140px" value="${defaultShipName}">
-				<button type="button" class="ctrl-btn" id="colony-ship-build">Build Ship</button>
+				<input id="colony-ship-name" type="text" placeholder="Ship name" style="width:140px" value="${escapeHtml(defaultShipName)}">
+				<button type="button" class="ctrl-btn" id="colony-ship-build">Queue at Shipyard</button>
 			</div>
 			<div id="colony-ship-cost">${costPreview}</div>
-			<div class="colony-project-list">${projects}</div>
+			<div id="colony-ship-queue" class="colony-project-list">${renderShipyardQueue(colony)}</div>
 		</div>
 	`;
 }
@@ -359,176 +717,154 @@ function onShipDesignChange(
 	if (!found) return;
 	const design = state.shipDesigns.get(designEl.value);
 	if (!design) {
-		costDiv.innerHTML = "";
+		updateMarkup(costDiv, "");
 		return;
 	}
-	const cost = computeShipResourceCost(design);
-	const affordable = canAffordShipbuild(colony, design);
-	const costHtml = formatResourceCost(cost, colony.stockpile.resources);
-	const bpPerDay = getShipbuildBpPerDay(colony);
-	const totalBp = Math.ceil(design.dryMassKg / 50);
-	const etaDays = bpPerDay > 0 ? Math.ceil(totalBp / bpPerDay) : null;
-	const etaText = etaDays === null ? "—" : `${etaDays} days`;
-	costDiv.innerHTML = `
-		<div class="colony-cost-preview ${affordable ? "" : "colony-cost-unaffordable"}">
-			<span style="color:#8a9a8a;font-size:10px">Cost: </span>${costHtml}
-			<span style="color:#6a8a6a;font-size:10px;margin-left:6px">Build: ${totalBp} BP · ETA: ${etaText}</span>
-		</div>
-	`;
+	updateMarkup(costDiv, renderYardPreview(colony, design));
 	// Auto-fill name if empty or still matches the auto-generated pattern
-	const existingCount = colony.shipbuildProjects.filter(
-		(p) => state.shipDesigns.get(p.designId)?.name === design.name,
-	).length;
-	const autoName = generateShipName(design.name, existingCount);
+	const autoName = generateShipName(design.name);
 	if (!nameEl.value || /^ISS .+-\d{3}$/.test(nameEl.value)) {
 		nameEl.value = autoName;
 	}
 }
 
-function attachEvents(entry: PlanetEntry): void {
-	// Construction
-	const buildAdd = document.getElementById("colony-build-add");
-	buildAdd?.addEventListener("click", () => {
-		const installationEl = document.getElementById(
-			"colony-build-installation",
-		) as HTMLSelectElement | null;
-		const qtyEl = document.getElementById("colony-build-qty") as HTMLInputElement | null;
-		const allocationEl = document.getElementById(
-			"colony-build-allocation",
-		) as HTMLSelectElement | null;
-		if (!installationEl || !qtyEl || !allocationEl) return;
+function attachIndustryEvents(bodyName: string): void {
+	const installation = document.querySelector<HTMLSelectElement>("#colony-build-installation");
+	const description = document.getElementById("colony-build-description");
+	const chosenInstallation = () => CONSTRUCTION_DEFS.find((def) => def.id === installation?.value);
+	const updateDescription = () => {
+		if (description) description.textContent = chosenInstallation()?.description ?? "";
+	};
+	installation?.addEventListener("change", updateDescription);
+	updateDescription();
+
+	document.getElementById("colony-build-add")?.addEventListener("click", () => {
+		const colony = state.colonies.get(bodyName);
+		const def = chosenInstallation();
+		const qty = document.querySelector<HTMLInputElement>("#colony-build-qty");
+		const allocation = document.querySelector<HTMLSelectElement>("#colony-build-allocation");
+		if (!colony || !def || !qty || !allocation) return;
 		addConstructionProject(
-			entry.data.name,
-			installationEl.value as Parameters<typeof addConstructionProject>[1],
-			Math.max(1, Number(qtyEl.value) || 1),
-			Math.max(1, Number(allocationEl.value) || 20),
+			bodyName,
+			def.id,
+			Math.max(1, Number(qty.value) || 1),
+			Math.max(1, Number(allocation.value) || 20),
 		);
-		renderColonyPanel(entry);
+		refreshConstruction(colony);
 	});
 
-	document.querySelectorAll(".colony-project-toggle").forEach((el) => {
-		el.addEventListener("click", () => {
-			const projectId = (el as HTMLElement).dataset.projectId;
-			if (!projectId) return;
-			toggleConstructionProjectPaused(entry.data.name, projectId);
-			renderColonyPanel(entry);
-		});
+	document.getElementById("colony-construction-queue")?.addEventListener("click", (event) => {
+		if (!(event.target instanceof Element)) return;
+		const button = event.target.closest<HTMLButtonElement>("button[data-project-id]");
+		const id = button?.dataset.projectId;
+		const colony = state.colonies.get(bodyName);
+		if (!id || !colony) return;
+		if (button.classList.contains("colony-project-toggle"))
+			toggleConstructionProjectPaused(bodyName, id);
+		else cancelConstructionProject(bodyName, id);
+		refreshConstruction(colony);
 	});
 
-	document.querySelectorAll(".colony-project-cancel").forEach((el) => {
-		el.addEventListener("click", () => {
-			const projectId = (el as HTMLElement).dataset.projectId;
-			if (!projectId) return;
-			cancelConstructionProject(entry.data.name, projectId);
-			renderColonyPanel(entry);
-		});
-	});
-
-	// Production
-	const prodAdd = document.getElementById("colony-prod-add");
-	prodAdd?.addEventListener("click", () => {
-		const [colony, found] = getColony(entry.data.name);
-		if (!found) return;
-		const itemEl = document.getElementById("colony-prod-item") as HTMLSelectElement | null;
-		const qtyEl = document.getElementById("colony-prod-qty") as HTMLInputElement | null;
-		const allocationEl = document.getElementById(
-			"colony-prod-allocation",
-		) as HTMLSelectElement | null;
-		if (!itemEl || !qtyEl || !allocationEl) return;
+	document.getElementById("colony-prod-add")?.addEventListener("click", () => {
+		const colony = state.colonies.get(bodyName);
+		const item = document.querySelector<HTMLSelectElement>("#colony-prod-item");
+		const qty = document.querySelector<HTMLInputElement>("#colony-prod-qty");
+		const allocation = document.querySelector<HTMLSelectElement>("#colony-prod-allocation");
+		if (!colony || !item || !qty || !allocation) return;
 		addProductionProject(
 			colony,
-			itemEl.value,
-			Math.max(1, Number(qtyEl.value) || 1),
-			Math.max(1, Number(allocationEl.value) || 20),
+			item.value,
+			Math.max(1, Number(qty.value) || 1),
+			Math.max(1, Number(allocation.value) || 20),
 		);
-		renderColonyPanel(entry);
+		refreshConstruction(colony);
 	});
 
-	document.querySelectorAll(".colony-prod-toggle").forEach((el) => {
-		el.addEventListener("click", () => {
-			const [colony, found] = getColony(entry.data.name);
-			if (!found) return;
-			const projectId = (el as HTMLElement).dataset.projectId;
-			if (!projectId) return;
-			pauseProductionProject(colony, projectId);
-			renderColonyPanel(entry);
-		});
+	document.getElementById("colony-production-queue")?.addEventListener("click", (event) => {
+		if (!(event.target instanceof Element)) return;
+		const button = event.target.closest<HTMLButtonElement>("button[data-project-id]");
+		const id = button?.dataset.projectId;
+		const colony = state.colonies.get(bodyName);
+		if (!id || !colony) return;
+		if (button.classList.contains("colony-prod-toggle")) pauseProductionProject(colony, id);
+		else cancelProductionProject(colony, id);
+		refreshConstruction(colony);
 	});
+}
 
-	document.querySelectorAll(".colony-prod-cancel").forEach((el) => {
-		el.addEventListener("click", () => {
-			const [colony, found] = getColony(entry.data.name);
-			if (!found) return;
-			const projectId = (el as HTMLElement).dataset.projectId;
-			if (!projectId) return;
-			cancelProductionProject(colony, projectId);
-			renderColonyPanel(entry);
-		});
-	});
-
-	// Shipyard — update cost preview when design selection changes
-	const designEl = document.getElementById("colony-ship-design") as HTMLSelectElement | null;
-	const nameEl = document.getElementById("colony-ship-name") as HTMLInputElement | null;
+function bindShipyard(bodyName: string): void {
+	const designEl = document.querySelector<HTMLSelectElement>("#colony-ship-design");
+	const nameEl = document.querySelector<HTMLInputElement>("#colony-ship-name");
 	const costDiv = document.getElementById("colony-ship-cost");
+	if (!designEl || !nameEl || !costDiv) return;
+	designEl.addEventListener("change", () => onShipDesignChange(bodyName, designEl, nameEl, costDiv));
 
-	if (designEl && nameEl && costDiv) {
-		designEl.addEventListener("change", () =>
-			onShipDesignChange(entry.data.name, designEl, nameEl, costDiv),
-		);
+	document.getElementById("colony-ship-build")?.addEventListener("click", () => {
+		const colony = state.colonies.get(bodyName);
+		if (!colony) return;
+		if (!addShipbuildProject(colony, designEl.value, nameEl.value.trim())) {
+			addNotification(
+				"info",
+				"Choose an active design and an unused ship name at a colony with a shipyard.",
+			);
+			return;
+		}
+		refreshColonyShipyard(bodyName, false);
+	});
+
+	document.getElementById("colony-ship-queue")?.addEventListener("click", (event) => {
+		if (!(event.target instanceof Element)) return;
+		const button = event.target.closest<HTMLButtonElement>("button[data-project-id]");
+		const id = button?.dataset.projectId;
+		const colony = state.colonies.get(bodyName);
+		if (!colony || !id) return;
+		if (button.classList.contains("colony-ship-toggle")) pauseShipbuildProject(colony, id);
+		else cancelShipbuildProject(colony, id);
+		refreshColonyShipyard(bodyName);
+	});
+}
+
+export function refreshColonyShipyard(bodyName: string, preserveName = true): void {
+	const section = getSection();
+	const colony = state.colonies.get(bodyName);
+	const yard = document.getElementById("colony-shipyard");
+	if (!colony || !yard || section?.dataset.body !== bodyName || section.classList.contains("hidden"))
+		return;
+	const selected = document.querySelector<HTMLSelectElement>("#colony-ship-design")?.value;
+	const name = document.querySelector<HTMLInputElement>("#colony-ship-name")?.value;
+	yard.innerHTML = renderShipyard(colony);
+	const designEl = document.querySelector<HTMLSelectElement>("#colony-ship-design");
+	const nameEl = document.querySelector<HTMLInputElement>("#colony-ship-name");
+	const costDiv = document.getElementById("colony-ship-cost");
+	if (designEl && nameEl && costDiv && selected) {
+		if ([...designEl.options].some((option) => option.value === selected)) designEl.value = selected;
+		onShipDesignChange(bodyName, designEl, nameEl, costDiv);
+		if (preserveName && name !== undefined && !/^ISS .+-\d{3}$/.test(name)) nameEl.value = name;
 	}
-
-	const buildBtn = document.getElementById("colony-ship-build");
-	buildBtn?.addEventListener("click", () => {
-		const [colony, found] = getColony(entry.data.name);
-		if (!found) return;
-		if (!designEl || !nameEl) return;
-		const designId = designEl.value;
-		const shipName = nameEl.value.trim();
-		const design = state.shipDesigns.get(designId);
-		if (!design || !shipName) return;
-		if (!canAffordShipbuild(colony, design)) return;
-		addShipbuildProject(colony, designId, shipName);
-		renderColonyPanel(entry);
-	});
-
-	document.querySelectorAll(".colony-ship-toggle").forEach((el) => {
-		el.addEventListener("click", () => {
-			const [colony, found] = getColony(entry.data.name);
-			if (!found) return;
-			const projectId = (el as HTMLElement).dataset.projectId;
-			if (!projectId) return;
-			pauseShipbuildProject(colony, projectId);
-			renderColonyPanel(entry);
-		});
-	});
-
-	document.querySelectorAll(".colony-ship-cancel").forEach((el) => {
-		el.addEventListener("click", () => {
-			const [colony, found] = getColony(entry.data.name);
-			if (!found) return;
-			const projectId = (el as HTMLElement).dataset.projectId;
-			if (!projectId) return;
-			cancelShipbuildProject(colony, projectId);
-			renderColonyPanel(entry);
-		});
-	});
+	bindShipyard(bodyName);
 }
 
 export function renderColonyPanel(entry: PlanetEntry): void {
 	const section = getSection();
-	const [_colony, found] = getColony(entry.data.name);
+	const [colony, found] = getColony(entry.data.name);
 	if (!section) return;
 	if (!found) {
 		section.classList.add("hidden");
 		section.innerHTML = "";
 		return;
 	}
+	section.dataset.body = colony.bodyName;
 	section.classList.remove("hidden");
 	section.innerHTML = `
 		${renderOverview(entry)}
-		${renderConstruction(entry)}
-		${renderProduction(entry)}
-		${renderShipyard(entry)}
+		${renderGovernorCard()}
+		${renderInstitutions()}
+		${renderConstruction()}
+		${renderProduction(colony)}
+		<div id="colony-shipyard">${renderShipyard(colony)}</div>
 	`;
-	attachEvents(entry);
+	attachIndustryEvents(colony.bodyName);
+	bindShipyard(colony.bodyName);
+	bindGovernorPolicy(colony.bodyName);
+	refreshColonyInstitutions(colony, true);
 }

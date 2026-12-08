@@ -8,6 +8,7 @@ import {
 	toggleCommand,
 } from "../core/commands";
 import { findBody } from "../core/entities";
+import { getFleetDirective } from "../core/fleets";
 import { state } from "../core/state";
 import { RESOURCES } from "../data/resources";
 import {
@@ -109,7 +110,10 @@ function buildTransferBodyList(
 
 		item.addEventListener("click", () => {
 			const [targetEntry, targetEntryFound] = findBody(dest.data.name);
-			if (targetEntryFound) initiateTransfer(ship, targetEntry, true);
+			if (targetEntryFound) {
+				if (getFleetDirective(ship)) setImmediateCommand(ship, "transfer-to", dest.data.name);
+				else initiateTransfer(ship, targetEntry, true);
+			}
 			parentDropdown.remove();
 			renderCommandTree(ship, container);
 		});
@@ -465,7 +469,7 @@ function buildPresetList(ship: ShipEntry, container: HTMLElement): HTMLDivElemen
 		item.textContent = preset.label;
 		item.addEventListener("click", () => {
 			const newEntry: CommandEntry = {
-				id: `cmd-${Date.now()}`,
+				id: `cmd-${++state.idCounters.command}`,
 				command: preset.command,
 				condition: { ...preset.condition } as CommandCondition,
 				enabled: true,
@@ -491,7 +495,7 @@ const MISSION_STEP_LABELS: Record<MissionStepType, string> = {
 };
 
 function missionStepId(): string {
-	return `mstep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+	return `mstep-${++state.idCounters.command}`;
 }
 
 function formatMissionStep(step: MissionStep): string {

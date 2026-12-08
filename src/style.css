@@ -467,6 +467,95 @@ body {
 	color: #6a9a6a;
 }
 
+#info-captain-row {
+	gap: 6px;
+}
+
+#info-captain-effects {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 3px;
+	margin-top: 3px;
+}
+
+.effect-chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+	margin: 4px 0;
+}
+
+.effect-chips span,
+.gov-badge {
+	border: 1px solid #38483d;
+	color: #a4bca7;
+	padding: 1px 4px;
+	font-size: 0.9em;
+}
+
+#info-captain-effects span {
+	border: 1px solid #2a3a2a;
+	padding: 1px 4px;
+}
+
+#governor-domains {
+	display: flex;
+	flex-wrap: wrap;
+	column-gap: 8px;
+}
+
+#governor-cap {
+	width: 5em;
+}
+
+#governor-log {
+	white-space: pre-line;
+}
+
+.operations-panel {
+	position: fixed;
+	inset: 48px 14px auto auto;
+	z-index: 25;
+	margin: 0;
+	box-sizing: border-box;
+	width: min(38rem, calc(100vw - 28px));
+	max-height: calc(100dvh - 62px);
+	overflow: auto;
+	background: #111722;
+	color: #c4d4c6;
+	border: 1px solid #3e5142;
+	padding: 0;
+}
+
+#personnel-panel {
+	width: min(25rem, calc(100vw - 28px));
+}
+
+.operations-panel .panel-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+}
+
+.operations-content {
+	display: grid;
+	gap: 8px;
+	padding: 8px;
+}
+
+.operations-content h3 {
+	margin: 8px 0 4px;
+	font-size: 1em;
+}
+
+.fleet-controls {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+	margin-bottom: 4px;
+}
+
 #info-colony-section {
 	margin-top: 8px;
 	padding-top: 6px;
@@ -523,7 +612,10 @@ body {
 }
 
 .colony-form select,
-.colony-form input {
+.colony-form input,
+#info-captain-select,
+#colony-academy-track,
+#colony-admin-select {
 	background: #141420;
 	border: 1px solid #2a3a2a;
 	color: #88cc88;

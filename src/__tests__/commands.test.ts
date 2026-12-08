@@ -4,9 +4,12 @@ import {
 	checkHoldForTanker,
 	checkPreemptiveService,
 	commanderDecide,
+	computeSafetyMargin,
+	getCommanderOrders,
 	incrementExperience,
 	learnFromEmergencyReturn,
 	learnFromMalfunction,
+	resolveShipDirective,
 } from "../core/commander";
 import {
 	bathtubFailRate,
@@ -26,9 +29,16 @@ import {
 import { rebuildEntityMaps } from "../core/entities";
 import { GameClock } from "../core/game-clock";
 import { invalidateIntentsCache, isTankerInboundFor, publishIntent } from "../core/intents";
-import { resolveShipSensorLevel } from "../core/ship-utils";
+import { resolveCommander, resolveShipSensorLevel } from "../core/ship-utils";
 import { state } from "../core/state";
-import type { BodyEntry, ColonyState, CommandEntry, ShipDesign, ShipEntry } from "../types";
+import type {
+	BodyEntry,
+	ColonyState,
+	CommandEntry,
+	Commander,
+	ShipDesign,
+	ShipEntry,
+} from "../types";
 
 const DEFAULT_MAINTENANCE = {
 	age: 0,
@@ -43,17 +53,34 @@ const DEFAULT_MAINTENANCE = {
 
 type MockShipOverrides = Omit<Partial<ShipEntry>, "maintenance"> & {
 	maintenance?: Partial<ShipEntry["maintenance"]>;
+	commander?: Commander;
 };
 
 function mockShip(overrides: MockShipOverrides = {}): ShipEntry {
-	const { maintenance, ...rest } = overrides;
+	const { maintenance, commander, ...rest } = overrides;
+	const captainId = commander ? `fixture-officer-${state.officers.size}` : null;
+	if (captainId && commander) {
+		state.officers.set(captainId, {
+			...commander,
+			id: captainId,
+			name: "Fixture Captain",
+			colonyBodyName: null,
+			traits: [],
+			graduatedDay: 0,
+			history: [],
+			rank: "captain",
+			skills: { navigation: 0, survey: 0, engineering: 0, leadership: 0 },
+			assignment: { kind: "ship", shipName: rest.data?.name ?? "Ship" },
+		});
+	}
 	return {
 		data: { name: "Ship" },
 		isShip: true,
 		fuelKg: 50000,
 		fuelCapacityKg: 50000,
 		crew: { count: 50, morale: 100, lastShoreLeave: 0, deploymentLimit: 180 },
-		commander: { caution: 0.3, initiative: 0.3, experience: 0 },
+		captainId,
+		passengers: [],
 		maintenance: { ...DEFAULT_MAINTENANCE, ...maintenance },
 		action: { type: null, commandId: null, startTime: 0, duration: 0, progress: 0 },
 		commandTree: { entries: [] },
@@ -1080,14 +1107,14 @@ describe("commander learning", () => {
 		const ship = mockShip({ commander: { caution: 0.3, initiative: 0.3, experience: 0 } });
 		learnFromMalfunction(ship);
 		// 0.3 + 0.08 * (1 - 0.3) = 0.3 + 0.056 = 0.356
-		expect(ship.commander.caution).toBeCloseTo(0.356, 3);
+		expect(resolveCommander(ship).caution).toBeCloseTo(0.356, 3);
 	});
 
 	it("learnFromMalfunction has diminishing returns at high judgment", () => {
 		const ship = mockShip({ commander: { caution: 0.85, initiative: 0.85, experience: 0 } });
 		learnFromMalfunction(ship);
 		// 0.85 + 0.08 * (1 - 0.85) = 0.85 + 0.012 = 0.862
-		expect(ship.commander.caution).toBeCloseTo(0.862, 3);
+		expect(resolveCommander(ship).caution).toBeCloseTo(0.862, 3);
 	});
 
 	it("learnFromMalfunction caps at 0.9", () => {
@@ -1096,26 +1123,26 @@ describe("commander learning", () => {
 		// 0.89 + 0.08 * 0.11 = 0.89 + 0.0088 = 0.8988 → below cap
 		learnFromMalfunction(ship);
 		// Should approach but not exceed 0.9
-		expect(ship.commander.caution).toBeLessThanOrEqual(0.9);
+		expect(resolveCommander(ship).caution).toBeLessThanOrEqual(0.9);
 	});
 
 	it("learnFromEmergencyReturn increases judgment at lower rate", () => {
 		const ship = mockShip({ commander: { caution: 0.3, initiative: 0.3, experience: 0 } });
 		learnFromEmergencyReturn(ship);
 		// 0.3 + 0.05 * (1 - 0.3) = 0.3 + 0.035 = 0.335
-		expect(ship.commander.caution).toBeCloseTo(0.335, 3);
+		expect(resolveCommander(ship).caution).toBeCloseTo(0.335, 3);
 	});
 
 	it("learnFromEmergencyReturn caps at 0.9", () => {
 		const ship = mockShip({ commander: { caution: 0.9, initiative: 0.9, experience: 0 } });
 		learnFromEmergencyReturn(ship);
-		expect(ship.commander.caution).toBe(0.9);
+		expect(resolveCommander(ship).caution).toBe(0.9);
 	});
 
 	it("incrementExperience bumps counter", () => {
 		const ship = mockShip({ commander: { caution: 0.3, initiative: 0.3, experience: 5 } });
 		incrementExperience(ship);
-		expect(ship.commander.experience).toBe(6);
+		expect(resolveCommander(ship).experience).toBe(6);
 	});
 });
 
@@ -1437,7 +1464,7 @@ describe("checkPreemptiveService -- command mappings", () => {
 		expect(result).toEqual({ action: "refuel" });
 	});
 
-	it("maps idle command to { action: 'idle' } when triggered", () => {
+	it("does not treat a conditional idle order as preemptive service", () => {
 		// Fuel 25%, threshold 20%, judgment 0.9 → triggers
 		const ship = mockShip({
 			hostPlanetName: "Earth",
@@ -1454,7 +1481,7 @@ describe("checkPreemptiveService -- command mappings", () => {
 			},
 		});
 		const result = checkPreemptiveService(ship, { action: "survey" });
-		expect(result).toEqual({ action: "idle" });
+		expect(result).toBeNull();
 	});
 });
 
@@ -1618,10 +1645,10 @@ describe("tickShipSimulation -- malfunction learning", () => {
 			},
 			commander: { caution: 0.3, initiative: 0.3, experience: 0 },
 		});
-		const judgmentBefore = ship.commander.caution;
+		const judgmentBefore = resolveCommander(ship).caution;
 		tickShipSimulation(ship, 91, 2000);
 		// Malfunction fires with integrity=1 and high age → judgment should increase
-		expect(ship.commander.caution).toBeGreaterThan(judgmentBefore);
+		expect(resolveCommander(ship).caution).toBeGreaterThan(judgmentBefore);
 	});
 });
 
@@ -1926,6 +1953,7 @@ function makeColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			fuelDepot: 1,
 			mine: 0,
 			lab: 0,
+			school: 0,
 			academy: 0,
 			storage: 0,
 			shipyard: 0,
@@ -2083,19 +2111,23 @@ describe("cache invalidation exports", () => {
 
 // --- resolveShipSensorLevel ---
 
-function mockShipDesign(id: string, sensorMultiplier: number): ShipDesign {
+function mockShipDesign(id: string, sensorId: string | null): ShipDesign {
 	return {
 		id,
 		name: `Design ${id}`,
+		familyId: id,
+		parentId: null,
+		revision: 1,
+		crewRequired: 10,
 		engineDesignId: "eng1",
 		engineCount: 1,
-		components: [],
+		components: sensorId ? [{ componentId: sensorId, count: 1 }] : [],
 		dryMassKg: 10000,
 		fuelCapacityKg: 50000,
 		cargoCapacityKg: 0,
 		crewCapacity: 50,
 		maxSupplies: 100,
-		sensorMultiplier,
+		sensorMultiplier: 1,
 		accelG: 0.1,
 		ispS: 10000,
 		armorHp: 0,
@@ -2112,20 +2144,20 @@ describe("resolveShipSensorLevel", () => {
 		expect(resolveShipSensorLevel(ship)).toBe(1);
 	});
 
-	it("ship with design sensorMultiplier 1.0 returns 1", () => {
-		state.shipDesigns.set("design-1.0", mockShipDesign("design-1.0", 1.0));
+	it("ship with design with a Basic Survey Sensor returns 1", () => {
+		state.shipDesigns.set("design-1.0", mockShipDesign("design-1.0", "sensor-basic"));
 		const ship = mockShip({ designId: "design-1.0" } as Partial<ShipEntry>);
 		expect(resolveShipSensorLevel(ship)).toBe(1);
 	});
 
-	it("ship with design sensorMultiplier 1.5 returns 2", () => {
-		state.shipDesigns.set("design-1.5", mockShipDesign("design-1.5", 1.5));
+	it("ship with design with an Improved Survey Sensor returns 2", () => {
+		state.shipDesigns.set("design-1.5", mockShipDesign("design-1.5", "sensor-improved"));
 		const ship = mockShip({ designId: "design-1.5" } as Partial<ShipEntry>);
 		expect(resolveShipSensorLevel(ship)).toBe(2);
 	});
 
-	it("ship with design sensorMultiplier 2.0 returns 3", () => {
-		state.shipDesigns.set("design-2.0", mockShipDesign("design-2.0", 2.0));
+	it("ship with design with a Deep Scan Array returns 3", () => {
+		state.shipDesigns.set("design-2.0", mockShipDesign("design-2.0", "sensor-deep"));
 		const ship = mockShip({ designId: "design-2.0" } as Partial<ShipEntry>);
 		expect(resolveShipSensorLevel(ship)).toBe(3);
 	});
@@ -2141,26 +2173,32 @@ describe("selectNextSurveyTarget -- sensor level filtering", () => {
 		invalidateSurveyTargetCache();
 	});
 
-	function shipWithSensor(sensorMultiplier: number): ShipEntry {
-		const designId = `sensor-design-${sensorMultiplier}`;
-		state.shipDesigns.set(designId, mockShipDesign(designId, sensorMultiplier));
+	function shipWithSensor(sensorId: string | null): ShipEntry {
+		const designId = `sensor-design-${sensorId}`;
+		state.shipDesigns.set(designId, mockShipDesign(designId, sensorId));
 		return mockShip({
 			designId,
 			mesh: { position: { x: 0, z: 0, distanceToSquared: () => 1 } } as unknown as ShipEntry["mesh"],
 		} as Partial<ShipEntry>);
 	}
 
+	it("a designed hull without a sensor cannot target even unsurveyed bodies", () => {
+		state.bodyMeshes = [mockBodyEntry("Mars", { survey: { surveyLevel: 0, deposits: [] } })];
+		const [, found] = selectNextSurveyTarget(shipWithSensor(null));
+		expect(found).toBe(false);
+	});
+
 	it("sensor level 1 ship skips bodies at surveyLevel 1 (already fully surveyed)", () => {
 		const body = mockBodyEntry("Venus", { survey: { surveyLevel: 1, deposits: [] } });
 		state.bodyMeshes = [body] as BodyEntry[];
-		const [, found] = selectNextSurveyTarget(shipWithSensor(1.0));
+		const [, found] = selectNextSurveyTarget(shipWithSensor("sensor-basic"));
 		expect(found).toBe(false);
 	});
 
 	it("sensor level 2 ship includes bodies at surveyLevel 1 (can survey deeper)", () => {
 		const body = mockBodyEntry("Venus", { survey: { surveyLevel: 1, deposits: [] } });
 		state.bodyMeshes = [body] as BodyEntry[];
-		const [target, found] = selectNextSurveyTarget(shipWithSensor(1.5));
+		const [target, found] = selectNextSurveyTarget(shipWithSensor("sensor-improved"));
 		expect(found).toBe(true);
 		expect(target).toBe("Venus");
 	});
@@ -2168,14 +2206,14 @@ describe("selectNextSurveyTarget -- sensor level filtering", () => {
 	it("sensor level 2 ship skips bodies at surveyLevel 2", () => {
 		const body = mockBodyEntry("Venus", { survey: { surveyLevel: 2, deposits: [] } });
 		state.bodyMeshes = [body] as BodyEntry[];
-		const [, found] = selectNextSurveyTarget(shipWithSensor(1.5));
+		const [, found] = selectNextSurveyTarget(shipWithSensor("sensor-improved"));
 		expect(found).toBe(false);
 	});
 
 	it("sensor level 1 ship targets body at surveyLevel 0 (normal unsurveyed case)", () => {
 		const body = mockBodyEntry("Mars", { survey: { surveyLevel: 0, deposits: [] } });
 		state.bodyMeshes = [body] as BodyEntry[];
-		const [target, found] = selectNextSurveyTarget(shipWithSensor(1.0));
+		const [target, found] = selectNextSurveyTarget(shipWithSensor("sensor-basic"));
 		expect(found).toBe(true);
 		expect(target).toBe("Mars");
 	});
@@ -2201,12 +2239,12 @@ describe("getUnsurvevedMoonsOfHost -- sensor level filtering", () => {
 
 	it("sensor level 2 ship at planet with surveyLevel 1 moon sees it as unsurveyed", () => {
 		const designId = "sensor-level-2";
-		state.shipDesigns.set(designId, mockShipDesign(designId, 1.5));
+		state.shipDesigns.set(designId, mockShipDesign(designId, "sensor-improved"));
 		const moon = mockBodyEntry("Luna", { isMoon: true, survey: { surveyLevel: 1, deposits: [] } });
 		const planet = mockBodyEntry("Earth", { moons: [moon] });
 		state.bodyMeshes = [planet] as BodyEntry[];
 		rebuildEntityMaps();
-		// sensorMultiplier 1.5 → level 2; moon at level 1 < maxLevel 2 → included
+		// with an Improved Survey Sensor → level 2; moon at level 1 < maxLevel 2 → included
 		const ship = mockShip({
 			hostPlanetName: "Earth",
 			designId,
@@ -2304,29 +2342,24 @@ describe("scored decisions", () => {
 	});
 });
 
-describe("judgment decay", () => {
-	it("judgment drifts toward 0.5 on successful action completion", () => {
-		const ship = mockShip({ commander: { caution: 0.8, initiative: 0.8, experience: 0 } });
+describe("captain personality", () => {
+	it("keeps decision traits stable over routine service", () => {
+		const ship = mockShip({ commander: { caution: 0.8, initiative: 0.2, experience: 0 } });
 		for (let i = 0; i < 10; i++) incrementExperience(ship);
-		expect(ship.commander.caution).toBeLessThan(0.8);
-		expect(ship.commander.caution).toBeGreaterThan(0.5);
+		expect(resolveCommander(ship)).toMatchObject({ caution: 0.8, initiative: 0.2, experience: 10 });
 	});
 
-	it("judgment drifts up from low values", () => {
-		const ship = mockShip({ commander: { caution: 0.2, initiative: 0.2, experience: 0 } });
-		for (let i = 0; i < 10; i++) incrementExperience(ship);
-		expect(ship.commander.caution).toBeGreaterThan(0.2);
-		expect(ship.commander.caution).toBeLessThan(0.5);
-	});
-
-	it("malfunction spike overrides drift", () => {
+	it("retains new caution learned from a malfunction during routine service", () => {
 		const ship = mockShip({ commander: { caution: 0.5, initiative: 0.5, experience: 0 } });
 		learnFromMalfunction(ship);
-		const afterSpike = ship.commander.caution;
+		const afterSpike = resolveCommander(ship).caution;
 		expect(afterSpike).toBeGreaterThan(0.5);
 		for (let i = 0; i < 5; i++) incrementExperience(ship);
-		expect(ship.commander.caution).toBeLessThan(afterSpike);
-		expect(ship.commander.caution).toBeGreaterThanOrEqual(0.5);
+		expect(resolveCommander(ship)).toMatchObject({
+			caution: afterSpike,
+			initiative: 0.5,
+			experience: 5,
+		});
 	});
 });
 
@@ -2493,5 +2526,54 @@ describe("isRefuelCandidate", () => {
 			fuelCapacityKg: 100000, // exactly 50%
 		});
 		expect(isRefuelCandidate(ship as unknown as BodyEntry, "Tanker", new Set())).toBe(false);
+	});
+});
+
+describe("directive priority", () => {
+	const immediate = mockEntry("player", "overhaul");
+	const missionOrders: ShipEntry["missionOrders"] = [
+		{ id: "haul", type: "transfer-to", target: "Earth" },
+	];
+	const safety = { action: "refuel" } as const;
+	const fleet = { action: "transfer", target: "Mars" } as const;
+	const standing = { action: "transfer", target: "Venus" } as const;
+
+	it.each([
+		["physical", true, true, true, true, true],
+		["immediate", false, true, true, true, true],
+		["safety", false, false, true, true, true],
+		["fleet", false, false, false, true, true],
+		["mission", false, false, false, false, true],
+		["standing", false, false, false, false, false],
+	] as const)("resolves %s ahead of every lower priority", (source, moving, manual, safe, ordered, personal) => {
+		const ship = mockShip({
+			shipState: moving ? "transferring" : "orbiting",
+			immediateCommand: manual ? immediate : null,
+			missionOrders: personal ? missionOrders : [],
+			missionOrderIndex: 0,
+		});
+		const before = structuredClone(ship);
+		const directive = resolveShipDirective(ship, {
+			safety: safe ? safety : null,
+			fleet: ordered ? fleet : null,
+			standing,
+		});
+		expect(directive.source).toBe(source);
+		expect(ship).toEqual(before);
+	});
+
+	it("does not misclassify a standing transfer as a safety override", () => {
+		const ship = mockShip({
+			missionOrders,
+			missionOrderIndex: 0,
+			commandTree: { entries: [mockEntry("routine", "transfer-to", { target: "Venus" })] },
+		});
+		expect(resolveShipDirective(ship, getCommanderOrders(ship)).source).toBe("mission");
+	});
+
+	it("requires more fuel margin as caution rises", () => {
+		for (let i = 1; i <= 10; i++) {
+			expect(computeSafetyMargin(i / 10)).toBeGreaterThan(computeSafetyMargin((i - 1) / 10));
+		}
 	});
 });

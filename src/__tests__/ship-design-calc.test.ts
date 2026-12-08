@@ -109,8 +109,8 @@ describe("computeShipStats — basic explorer", () => {
 		expect(stats.maxSupplies).toBe(requireComponent("maint-basic").suppliesCapacity);
 	});
 
-	it("sensorMultiplier matches sensor-basic bonus", () => {
-		expect(stats.sensorMultiplier).toBe(requireComponent("sensor-basic").sensorBonus);
+	it("survey speed matches the installed suite", () => {
+		expect(stats.surveySpeed).toBe(requireComponent("sensor-basic").surveySpeed);
 	});
 
 	it("cargoCapacityKg is 0 with no cargo bay", () => {
@@ -189,8 +189,8 @@ describe("computeShipStats — multi-engine accel scaling", () => {
 describe("computeShipStats — sensor multiplier", () => {
 	it("takes the best sensor bonus, not the sum", () => {
 		const engine = makeEngineDesign();
-		const basicBonus = requireComponent("sensor-basic").sensorBonus ?? 0;
-		const improvedBonus = requireComponent("sensor-improved").sensorBonus ?? 0;
+		const basicSpeed = requireComponent("sensor-basic").surveySpeed ?? 0;
+		const improvedSpeed = requireComponent("sensor-improved").surveySpeed ?? 0;
 		const components: ShipDesignComponent[] = [
 			{ componentId: "bridge-standard", count: 1 },
 			{ componentId: "crew-small", count: 1 },
@@ -199,9 +199,9 @@ describe("computeShipStats — sensor multiplier", () => {
 			{ componentId: "sensor-improved", count: 1 },
 		];
 		const stats = computeShipStats(engine, 1, components);
-		// Should be max(1.0, 1.5) = 1.5, not 1.0 + 1.5 = 2.5
-		expect(stats.sensorMultiplier).toBe(improvedBonus);
-		expect(stats.sensorMultiplier).not.toBe(basicBonus + improvedBonus);
+		expect(stats.surveyLevel).toBe(2);
+		expect(stats.surveySpeed).toBe(improvedSpeed);
+		expect(stats.surveySpeed).not.toBe(basicSpeed + improvedSpeed);
 	});
 });
 

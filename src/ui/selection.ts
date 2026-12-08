@@ -1,8 +1,18 @@
 import * as THREE from "three";
 import { getCargoWeightKg } from "../core/cargo";
 import { computeColonyWorkforce, getColony } from "../core/colonies";
-import { hullCeiling } from "../core/commands";
+import { getHullWearAge, hullCeiling } from "../core/commands";
 import { findShip, findStar } from "../core/entities";
+import { currentFleetOrder } from "../core/fleets";
+import {
+	assignCaptain,
+	describeCommandCandidate,
+	getAutoFillCaptain,
+	getCaptainCandidates,
+	getOfficerCautionLabel,
+	getPersonnelPort,
+} from "../core/personnel";
+import { getShipFleet, resolveAssignedCaptain } from "../core/ship-utils";
 import { MAX_CLICK_DIST, simTimeToDate, state } from "../core/state";
 import { getResourceDef } from "../data/resources";
 import { ENGINE_TYPES } from "../math/ship-physics";
@@ -14,12 +24,14 @@ import type {
 	AsteroidInfo,
 	BodyEntry,
 	FlyToState,
+	OfficerState,
 	ResourceDeposit,
 	ShipEntry,
 } from "../types";
 import { isCometEntry, isPlanetEntry, isShipEntry, isSurveyable } from "../types";
-import { renderColonyPanel } from "./colony-panel";
+import { refreshColonyInstitutions, renderColonyPanel } from "./colony-panel";
 import { renderCommandTree } from "./commands";
+import { fleetOrderLabel, openFleetPanel } from "./fleet-panel";
 import { pushBodySelected } from "./resource-viewer";
 
 /** Format a ship's orbiting action as display text. */
@@ -132,7 +144,7 @@ function getFreeSlot(): HTMLElement | null {
 }
 
 function buildPinnedBodyHTML(entry: ShipEntry): string {
-	const ceiling = hullCeiling(entry.maintenance.totalAge, entry.maintenance.lastRefitAge);
+	const ceiling = hullCeiling(getHullWearAge(entry), entry.maintenance.lastRefitAge);
 	const hullCurrent = Math.round(entry.maintenance.hullIntegrity);
 	const hullCap = Math.round(ceiling);
 	const hullText = hullCap < 100 ? `${hullCurrent}% / ${hullCap}%` : `${hullCurrent}%`;
@@ -239,7 +251,10 @@ function releaseSlot(shipName: string): void {
 export function updateAllPinnedPanels(): void {
 	for (const [shipName, slot] of slotAssignments) {
 		const [entry, found] = findShip(shipName);
-		if (!found || !entry) continue;
+		if (!found || !entry) {
+			releaseSlot(shipName);
+			continue;
+		}
 		const body = slot.querySelector(".ship-panel-body");
 		if (body) body.innerHTML = buildPinnedBodyHTML(entry);
 	}
@@ -314,6 +329,8 @@ const SHIP_ROW_IDS = [
 	"info-ship-engine",
 	"info-ship-fuel",
 	"info-crew-row",
+	"info-captain-row",
+	"info-fleet-row",
 	"info-morale-row",
 	"info-leave-row",
 	"info-hull-row",
@@ -375,7 +392,7 @@ function updateBodyInfoTitle(entry: BodyEntry): void {
 }
 
 function updateHullAndAge(entry: ShipEntry): void {
-	const ceiling = hullCeiling(entry.maintenance.totalAge, entry.maintenance.lastRefitAge);
+	const ceiling = hullCeiling(getHullWearAge(entry), entry.maintenance.lastRefitAge);
 	const hullEl = document.getElementById("info-hull-value");
 	if (hullEl) {
 		const current = Math.round(entry.maintenance.hullIntegrity);
@@ -400,7 +417,137 @@ function updateHullAndAge(entry: ShipEntry): void {
 	}
 }
 
+function describeCaptain(captain: OfficerState | undefined): string[] {
+	if (!captain) return ["Acting commander · no bonuses"];
+	const { survey, navigation, engineering, leadership } = captain.skills;
+	const labels = [
+		[survey, "+", "Survey speed"],
+		[navigation, "−", "Flight fuel"],
+		[engineering, "−", "Wear & failure risk"],
+		[leadership, "−", "Morale decay"],
+	] as const;
+	return [
+		...labels
+			.filter(([bonus]) => bonus > 0)
+			.map(([bonus, sign, label]) => `${sign}${Math.round(bonus * 100)}% ${label}`),
+		getOfficerCautionLabel(captain.caution),
+		...captain.traits.filter((trait) => !["Cautious", "Bold", "Measured"].includes(trait)),
+	];
+}
+
+function renderCaptainEffects(container: HTMLElement, labels: string[]): void {
+	const key = labels.join("|");
+	if (container.dataset.effects === key) return;
+	container.dataset.effects = key;
+	container.replaceChildren(
+		...labels.map((label) => {
+			const chip = document.createElement("span");
+			chip.textContent = label;
+			return chip;
+		}),
+	);
+}
+
+function describePassengers(ship: ShipEntry): string {
+	return (ship.passengers ?? [])
+		.map(({ personId, destinationBodyName }) => {
+			const person =
+				state.scientists.get(personId) ??
+				state.officers.get(personId) ??
+				state.administrators.get(personId);
+			return `${person?.name ?? personId} → ${destinationBodyName}`;
+		})
+		.join(" · ");
+}
+
+let lastCaptainRefresh = 0;
+
+function describeCaptainAvailability(
+	ship: ShipEntry,
+	atPort: boolean,
+	canRecruit: boolean,
+): string {
+	if (!atPort) return ship.shipState === "transferring" ? "In transit" : "Away from port";
+	return canRecruit ? "" : "No idle local officers";
+}
+
+function attachCaptainControls(
+	name: string,
+	select: HTMLSelectElement,
+	auto: HTMLButtonElement,
+): void {
+	select.onchange = () => {
+		const [ship] = findShip(name);
+		if (!ship) return;
+		assignCaptain(ship, select.value || null);
+		refreshCaptainRow(ship, true);
+	};
+	auto.onclick = () => {
+		const [ship] = findShip(name);
+		if (!ship) return;
+		const best = getAutoFillCaptain(ship);
+		if (!ship.captainId && best) assignCaptain(ship, best.id);
+		refreshCaptainRow(ship, true);
+	};
+}
+
+function refreshCaptainRow(ship: ShipEntry, force = false): void {
+	const now = performance.now();
+	if (!force && now - lastCaptainRefresh < 250) return;
+	lastCaptainRefresh = now;
+	const select = document.querySelector<HTMLSelectElement>("#info-captain-select");
+	const auto = document.querySelector<HTMLButtonElement>("#info-captain-auto");
+	const effects = document.getElementById("info-captain-effects");
+	const passengers = document.getElementById("info-passengers");
+	if (!select || !auto || !effects || !passengers) return;
+	const captain = resolveAssignedCaptain(ship);
+	const port = getPersonnelPort(ship);
+	const candidates = getCaptainCandidates(ship);
+	const choices = captain ? [captain, ...candidates] : candidates;
+	const key = JSON.stringify(choices.map((person) => [person.id, describeCommandCandidate(person)]));
+	if (force || select.dataset.choices !== key) {
+		select.replaceChildren(
+			new Option("Vacant", ""),
+			...choices.map((person) => new Option(describeCommandCandidate(person), person.id)),
+		);
+		select.dataset.choices = key;
+	}
+	select.value = captain?.id ?? "";
+	select.disabled = !port || ship.maintenance.hullIntegrity <= 0;
+	auto.disabled = select.disabled || !!captain || candidates.length === 0;
+	const messages = describeCaptain(captain);
+	const availability = describeCaptainAvailability(ship, !!port, !!captain || candidates.length > 0);
+	if (availability) messages.push(availability);
+	renderCaptainEffects(effects, messages);
+	passengers.textContent = describePassengers(ship);
+	if (force) attachCaptainControls(ship.data.name, select, auto);
+}
+
+function refreshShipFleet(ship: ShipEntry): void {
+	const fleet = getShipFleet(ship);
+	const step = fleet && currentFleetOrder(fleet);
+	const role = fleet?.detachedShips.includes(ship.data.name)
+		? " · Detached"
+		: fleet?.flagshipName === ship.data.name
+			? " · Flagship"
+			: "";
+	const text = fleet
+		? `${fleet.name}${role}${step ? ` · ${fleetOrderLabel(step)}` : ""}`
+		: "Unassigned";
+	const status = document.getElementById("info-fleet-status");
+	if (status && status.textContent !== text) status.textContent = text;
+}
+
 function showShipPanel(entry: ShipEntry): void {
+	refreshCaptainRow(entry, true);
+	refreshShipFleet(entry);
+	const fleetButton = document.getElementById("info-fleet-open");
+	const shipName = entry.data.name;
+	if (fleetButton)
+		fleetButton.onclick = () => {
+			const [ship] = findShip(shipName);
+			if (ship) openFleetPanel(getShipFleet(ship)?.id);
+		};
 	for (const id of SHIP_ROW_IDS) {
 		document.getElementById(id)?.classList.remove("hidden");
 	}
@@ -606,6 +753,8 @@ export function updateFollow(dt = 0.033): void {
 }
 
 function updateShipStatus(entry: ShipEntry): void {
+	refreshCaptainRow(entry);
+	refreshShipFleet(entry);
 	setColoredPct("info-morale-value", Math.round(entry.crew.morale));
 
 	const leaveEl = document.getElementById("info-leave-value");
@@ -635,8 +784,12 @@ function updateShipStatus(entry: ShipEntry): void {
 }
 
 export function updateSelectedBody(): void {
-	if (state.selectedBody && isShipEntry(state.selectedBody)) {
+	if (!state.selectedBody) return;
+	if (isShipEntry(state.selectedBody)) {
 		updateShipStatus(state.selectedBody);
+	} else if (isPlanetEntry(state.selectedBody)) {
+		const colony = state.colonies.get(state.selectedBody.data.name);
+		if (colony) refreshColonyInstitutions(colony);
 	}
 }
 

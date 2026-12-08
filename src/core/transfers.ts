@@ -1,7 +1,8 @@
-import { computeTotalFuelCost, findAffordableAccelG } from "../math/ship-physics";
+import { planRoundTrip, planTransferLeg } from "../math/ship-physics";
 import { bodyAUFromPosition, distanceKmBetween } from "../math/transfer";
 import type { BodyEntry, ShipEntry } from "../types";
 import { findAsteroidEntity, findBody, findByMesh } from "./entities";
+import { disembarkArrivingPersonnel, updateCaptainLocation } from "./personnel";
 import { resolveShipPhysics } from "./ship-utils";
 import { gameLog, state } from "./state";
 
@@ -39,45 +40,46 @@ export function setTransferHooks(
 }
 
 /** Resolve the host body a ship is orbiting (planet or asteroid). */
-function resolveHost(hostName: string): BodyEntry | undefined {
+export function resolveTransferBody(hostName: string): BodyEntry | undefined {
 	const [hostBody, hostBodyFound] = findBody(hostName);
-	if (hostBodyFound) return hostBody;
+	if (hostBodyFound && !hostBody.isShip && hostBody.data.type !== "Star") return hostBody;
 	const [hit, hitFound] = findAsteroidEntity(hostName);
 	if (hitFound && _asteroidProxy) return _asteroidProxy(hit.asteroid, hit.beltEntry);
 	return undefined;
 }
 
-/** Try to throttle acceleration to fit fuel budget. Returns null if impossible. */
-function tryThrottle(
-	entry: ShipEntry,
-	distKm: number,
-	maxAccelG: number,
-	ispS: number,
-	dryMassKg: number,
-	opMult: number,
-	fuelMod: number,
-	showUI: boolean,
-): { totalFuelKg: number; transferDays: number; accelG: number } | null {
-	const throttled = findAffordableAccelG(
-		distKm,
-		ispS,
-		dryMassKg,
-		entry.fuelCapacityKg,
-		maxAccelG,
-		entry.fuelKg,
-		opMult,
-		fuelMod,
+export function estimateShipLeg(
+	ship: ShipEntry,
+	target: BodyEntry,
+	origin = resolveTransferBody(ship.stationTarget ?? ship.hostPlanetName),
+	fuelKg = ship.fuelKg,
+	fleetLeg = false,
+) {
+	if (!origin) return null;
+	const distanceKm = distanceKmBetween(origin, target);
+	return planTransferLeg(
+		distanceKm,
+		{
+			...resolveShipPhysics(ship, fleetLeg),
+			fuelKg,
+			fuelCapacityKg: ship.fuelCapacityKg,
+		},
+		state.fuelBurnMultiplier,
 	);
-	if (!throttled) {
-		if (showUI && _showStatus) {
-			_showStatus("Insufficient fuel for transfer at any acceleration");
-		}
-		return null;
-	}
-	gameLog(
-		`[transfer] ${entry.data.name}: throttled ${maxAccelG.toFixed(3)}G → ${throttled.accelG.toFixed(3)}G (fuel: ${throttled.totalFuelKg.toFixed(0)}kg, ${throttled.transferDays.toFixed(1)}d)`,
+}
+
+export function estimateShipRoundTrip(ship: ShipEntry, target: BodyEntry, returnTo: BodyEntry) {
+	const host = resolveTransferBody(ship.stationTarget ?? ship.hostPlanetName);
+	if (!host) return null;
+	return planRoundTrip(
+		distanceKmBetween(host, target),
+		distanceKmBetween(target, returnTo),
+		{
+			...resolveShipPhysics(ship),
+			fuelCapacityKg: ship.fuelCapacityKg,
+		},
+		state.fuelBurnMultiplier,
 	);
-	return throttled;
 }
 
 /**
@@ -96,23 +98,27 @@ export function commitTransferSim(entry: ShipEntry, gameDays: number, targetName
 	entry.shipState = "transferring";
 	entry.pendingTransfer = null;
 	entry.stationTarget = null;
+	updateCaptainLocation(entry);
 }
 
 /**
  * Complete a transfer at the sim level: update ship state fields to orbiting.
  * Does not touch mesh position or trail geometry — call this before visual cleanup.
  */
-export function completeTransferSim(entry: ShipEntry): void {
+export function completeTransferSim(entry: ShipEntry): string {
 	const transferTarget = entry.transferTarget ?? "";
 	const [target, targetFound] = findBody(transferTarget);
 
 	entry.shipState = "orbiting";
-	if (targetFound && target.isMoon && target.parentMesh) {
+	if (targetFound && target.isMoon && target.parentMesh && !state.colonies.has(transferTarget)) {
 		const parent = findByMesh(target.parentMesh);
 		entry.hostPlanetName = parent ? parent.data.name : transferTarget;
+		// A flyby or survey at a non-colony moon is not a visit to the parent colony.
+		if (parent && state.colonies.has(parent.data.name)) entry.stationTarget = transferTarget;
 	} else {
 		entry.hostPlanetName = transferTarget;
 	}
+	disembarkArrivingPersonnel(entry, transferTarget);
 	entry.transferTarget = null;
 	entry.transferFuelTotal = 0;
 	entry.pendingTransfer = null;
@@ -129,6 +135,7 @@ export function completeTransferSim(entry: ShipEntry): void {
 			entry.orbitA = hit.asteroid.au;
 		}
 	}
+	return transferTarget;
 }
 
 /** Pure calculation: proportionally adjust fuel budget for remaining transfer time. */
@@ -165,44 +172,35 @@ export function initiateTransfer(
 	entry: ShipEntry,
 	targetEntry: BodyEntry,
 	showUI = false,
+	fuelBudgetKg = entry.fuelKg,
+	fleetLeg = false,
 ): boolean {
 	if (!entry.isShip || entry.shipState === "transferring") return false;
 
-	const host = resolveHost(entry.hostPlanetName);
+	const host = resolveTransferBody(entry.stationTarget ?? entry.hostPlanetName);
 	if (!host) return false;
 
-	const distKm = distanceKmBetween(host, targetEntry);
-	if (distKm < 1) return false;
-
-	const physics = resolveShipPhysics(entry);
-	const opMult = state.fuelBurnMultiplier;
-
-	let cost = computeTotalFuelCost(
-		distKm,
-		physics.accelG,
-		physics.ispS,
-		physics.dryMassKg,
-		entry.fuelCapacityKg,
-		opMult,
-		physics.fuelMod,
+	if (distanceKmBetween(host, targetEntry) < 1) return false;
+	const cost = estimateShipLeg(
+		entry,
+		targetEntry,
+		host,
+		Math.min(entry.fuelKg, fuelBudgetKg),
+		fleetLeg,
 	);
-
-	if (cost.totalFuelKg > entry.fuelKg) {
-		const throttled = tryThrottle(
-			entry,
-			distKm,
-			physics.accelG,
-			physics.ispS,
-			physics.dryMassKg,
-			opMult,
-			physics.fuelMod,
-			showUI,
+	if (!cost) {
+		if (showUI) _showStatus?.("Insufficient fuel for transfer at any acceleration");
+		return false;
+	}
+	const maxAccelG = resolveShipPhysics(entry).accelG;
+	if (cost.accelG < maxAccelG) {
+		gameLog(
+			`[transfer] ${entry.data.name}: throttled ${maxAccelG.toFixed(3)}G → ${cost.accelG.toFixed(3)}G`,
 		);
-		if (!throttled) return false;
-		cost = { rocketFuelKg: 0, opBurnKg: 0, ...throttled };
 	}
 
 	entry.transferFuelTotal = cost.totalFuelKg;
+	entry.missionTransferStepId = null;
 
 	const r1 = host.data.distance || bodyAUFromPosition(host);
 	const r2 = targetEntry.data.distance || bodyAUFromPosition(targetEntry);
@@ -210,6 +208,8 @@ export function initiateTransfer(
 
 	if (_visualCommit) {
 		_visualCommit(entry, targetEntry, cost.transferDays, targetEntry.data.name);
+	} else {
+		commitTransferSim(entry, cost.transferDays, targetEntry.data.name);
 	}
 	return true;
 }

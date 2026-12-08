@@ -1,12 +1,14 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	advanceMissionTransferStep,
+	completeMissionTransfer,
 	getCargoCapacityKg,
 	getCargoWeightKg,
 	getMissionTransferTarget,
 	hasMissionOrders,
 	tickMissionOrders,
 } from "../core/cargo";
+import { defaultGovernorPolicy } from "../core/governor";
 import { state } from "../core/state";
 import type { ColonyState, MissionStep, ShipDesign, ShipEntry } from "../types";
 
@@ -17,7 +19,8 @@ function mockShip(overrides: Partial<ShipEntry> = {}): ShipEntry {
 		fuelKg: 50000,
 		fuelCapacityKg: 50000,
 		crew: { count: 50, morale: 100, lastShoreLeave: 0, deploymentLimit: 180 },
-		commander: { caution: 0.3, initiative: 0.3, experience: 0 },
+		captainId: null,
+		passengers: [],
 		maintenance: {
 			age: 0,
 			totalAge: 0,
@@ -54,6 +57,7 @@ function mockColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			fuelDepot: 0,
 			mine: 0,
 			lab: 0,
+			school: 0,
 			academy: 0,
 			storage: 0,
 			shipyard: 0,
@@ -69,11 +73,13 @@ function mockColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 		},
 		massDriverTarget: null,
 		academyProgress: 0,
+		governorId: null,
+		governorPolicy: defaultGovernorPolicy(),
 		researchPoints: 0,
 		constructionProjects: [],
 		productionProjects: [],
 		shipbuildProjects: [],
-		transferQueue: [],
+		academyTrack: "science",
 		...overrides,
 	};
 }
@@ -675,5 +681,44 @@ describe("full cargo cycle", () => {
 		// Step 4: Repeat
 		tickMissionOrders(ship, 1);
 		expect(ship.missionOrderIndex).toBe(0);
+	});
+});
+
+describe("mission transfer binding and cargo carry", () => {
+	it("does not advance for a safety diversion or a replaced mission step", () => {
+		const transfer = step("transfer-to", { id: "mission-A", target: "Mars" });
+		const ship = mockShip({ hostPlanetName: "Mars", missionOrders: [transfer] });
+		completeMissionTransfer(ship, "Mars");
+		expect(ship.missionOrderIndex).toBe(0);
+		ship.missionTransferStepId = "replaced-step";
+		completeMissionTransfer(ship, "Mars");
+		expect(ship.missionOrderIndex).toBe(0);
+		ship.missionTransferStepId = transfer.id;
+		completeMissionTransfer(ship, "Venus");
+		expect(ship.missionOrderIndex).toBe(0);
+		ship.missionTransferStepId = transfer.id;
+		completeMissionTransfer(ship, "Mars");
+		expect(ship.missionOrderIndex).toBe(1);
+		expect(ship.missionTransferStepId).toBeNull();
+	});
+
+	it("keeps fractional progress and tracks quantity across small load/unload ticks", () => {
+		const colony = mockColony("Earth");
+		colony.stockpile.flatPacked["flat-mine"] = 9;
+		state.colonies.set(colony.bodyName, colony);
+		const ship = mockShip({
+			designStats: { cargoCapacityKg: 5000 } as ShipDesign,
+			missionOrders: [
+				step("load-cargo", { itemId: "flat-mine", quantity: 3 }),
+				step("unload-cargo", { itemId: "flat-mine", quantity: 2 }),
+			],
+		});
+		for (let i = 0; i < 15; i++) tickMissionOrders(ship, 0.1);
+		expect(ship.cargoHold["flat-mine"]).toBe(3);
+		expect(ship.missionOrderIndex).toBe(1);
+		for (let i = 0; i < 10; i++) tickMissionOrders(ship, 0.1);
+		expect(ship.cargoHold["flat-mine"]).toBe(1);
+		expect(colony.stockpile.flatPacked["flat-mine"]).toBe(8);
+		expect(ship.missionOrderIndex).toBe(2);
 	});
 });

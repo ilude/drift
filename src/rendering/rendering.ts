@@ -543,9 +543,9 @@ function updateSingleBody(
 	recordTrailSample(entry, simDt, camDist);
 }
 
-export function updatePositions(dt: number, camDist: number): void {
+export function updatePositions(dt: number, camDist: number, initialize = false): void {
 	const simDt = dt * state.timeSpeed;
-	if (simDt === 0) return;
+	if (simDt === 0 && !initialize) return;
 
 	const zoomFactor = ZOOM_BASE / camDist;
 	const moonScale = moonOrbitScale(zoomFactor);

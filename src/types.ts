@@ -1,4 +1,8 @@
 import type * as THREE from "three";
+import type { EngineDesign, ShipDesign, ShipStats } from "./data/ship-designs";
+
+export type { EngineDesign, ShipDesign, ShipDesignComponent } from "./data/ship-designs";
+
 import type { GameClock } from "./core/game-clock";
 
 // Go-style result tuple: [value, true] on success, [null, false] on failure.
@@ -139,6 +143,29 @@ export type CommandType =
 
 export type MissionStepType = "load-cargo" | "unload-cargo" | "transfer-to" | "repeat";
 
+export type FleetOrderStep = { id: string } & (
+	| { type: "transfer" | "survey"; target: string }
+	| { type: "hold"; days: number | null }
+);
+
+export interface FleetState {
+	id: string;
+	name: string;
+	shipNames: string[];
+	flagshipName: string | null;
+	captainId: string | null;
+	orders: FleetOrderStep[];
+	orderIndex: number;
+	activeOrderId: string | null;
+	participatingShips: string[];
+	detachedShips: string[];
+	diversionReasons: Record<string, string>;
+	waitForDetached: boolean;
+	paused: boolean;
+	holdDaysRemaining: number | null;
+	surveyLevel: number | null;
+}
+
 export interface MissionStep {
 	id: string;
 	type: MissionStepType;
@@ -214,6 +241,7 @@ export interface ShipCrew {
 	count: number;
 	morale: number;
 	lastShoreLeave: number;
+	leadershipDaysSaved?: number;
 	deploymentLimit: number;
 }
 
@@ -228,7 +256,8 @@ export type ColonyInstallationId =
 	| "repair-yard"
 	| "fuel-depot"
 	| "mine"
-	| "lab"
+	| "research-lab"
+	| "school"
 	| "academy"
 	| "storage"
 	| "shipyard"
@@ -242,6 +271,7 @@ export interface ColonyInstallations {
 	fuelDepot: number;
 	mine: number;
 	lab: number;
+	school: number;
 	academy: number;
 	storage: number;
 	shipyard: number;
@@ -288,9 +318,19 @@ export interface ColonyState {
 	constructionProjects: ColonyConstructionProject[];
 	productionProjects: ColonyProductionProject[];
 	shipbuildProjects: ColonyShipbuildProject[];
-	transferQueue: ScientistTransferRequest[];
 	massDriverTarget: string | null;
+	academyTrack: AcademyTrack;
 	academyProgress: number;
+	governorId: string | null;
+	governorPolicy: GovernorPolicy;
+}
+
+export interface GovernorPolicy {
+	enabled: boolean;
+	domains: Record<"construction" | "mining" | "infrastructure" | "education", boolean>;
+	allocationCapPct: number;
+	lastReviewDay: number;
+	log: { day: number; action: string; reason: string }[];
 }
 
 export interface ColonyWorkforce {
@@ -312,11 +352,13 @@ export interface ColonyQualities {
 	shipbuilding: number;
 	storageCapacity: number;
 	staffingRatio: number;
+	governorBonuses: AdministratorState["skills"];
 }
 
 export interface ColonyConstructionProject {
 	id: string;
 	installationId: ColonyInstallationId;
+	owner: "player" | "governor";
 	quantityRemaining: number;
 	totalQuantity: number;
 	allocationPct: number;
@@ -331,35 +373,58 @@ export interface ColonyResearchProject {
 	assignedLabs: number;
 	progressRp: number;
 	paused: boolean;
+	resumeLabs?: number;
 	queuedAt: number;
 	startedAt: number | null;
 	difficulty: number;
 }
 
-export interface ScientistState {
+export type AcademyTrack = "science" | "naval" | "administration";
+
+export interface PersonnelState {
 	id: string;
 	name: string;
-	colonyBodyName: string;
+	colonyBodyName: string | null;
+	traits: string[];
+	experience: number;
+	graduatedDay: number;
+	history: { day: number; text: string }[];
+}
+
+export interface ScientistState extends PersonnelState {
 	primaryCategory: string;
 	secondaryCategory: string;
 	activeProjectTechId: string | null;
 	projectQueue: string[];
 	assignedLabs: number;
 	adminCap: number;
+	baseAdminCap: number;
 	categoryBonuses: Record<string, number>;
 	completedProjects: string[];
 	experienceByCategory: Record<string, number>;
 }
 
-export interface ScientistTransferRequest {
-	id: string;
-	scientistId: string;
-	originBodyName: string;
+export interface OfficerSkills {
+	navigation: number;
+	survey: number;
+	engineering: number;
+	leadership: number;
+}
+
+export interface OfficerState extends PersonnelState, Commander {
+	rank: "lieutenant" | "captain" | "commodore";
+	skills: OfficerSkills;
+	assignment: { kind: "ship"; shipName: string } | { kind: "fleet"; fleetId: string } | null;
+}
+
+export interface AdministratorState extends PersonnelState {
+	skills: { construction: number; logistics: number; science: number };
+	assignment: { kind: "colony"; bodyName: string } | null;
+}
+
+export interface PersonnelPassenger {
+	personId: string;
 	destinationBodyName: string;
-	requestedAt: number;
-	status: "queued" | "in-transit" | "complete";
-	estimatedArrivalDay: number | null;
-	assignedShipName: string | null;
 }
 
 export type GameLogCategory = "Research" | "Colony" | "Logistics" | "Ship" | "System";
@@ -375,6 +440,8 @@ export interface GameLogEntry {
 export interface ShipMaintenance {
 	age: number;
 	totalAge: number;
+	// Lifetime days of hull wear avoided through engineering.
+	hullWearSavedDays?: number;
 	lastRefitAge: number;
 	supplies: number;
 	maxSupplies: number;
@@ -387,6 +454,7 @@ export interface ShipAction {
 	type: CommandType | null;
 	commandId: string | null;
 	target?: string;
+	surveyLevel?: number;
 	startTime: number;
 	duration: number;
 	progress: number;
@@ -410,6 +478,8 @@ export type NotificationType =
 	| "colony-blocked"
 	| "colony-low-supplies"
 	| "ship-built"
+	| "fleet-diverted"
+	| "personnel-graduated"
 	| "scientist-graduated";
 
 export interface GameNotification {
@@ -486,6 +556,8 @@ export interface CometEntry extends BaseEntry, Surveyable {
 
 export interface ShipEntry extends BaseEntry {
 	data: ShipEntryData;
+	id: string;
+	designStats?: ShipStats;
 	isShip: true;
 	isComet?: false;
 	// Ship physics
@@ -532,7 +604,10 @@ export interface ShipEntry extends BaseEntry {
 	commandTree: CommandTree;
 	immediateCommand: CommandEntry | null;
 	crew: ShipCrew;
-	commander: Commander;
+	captainId: string | null;
+	fleetId: string | null;
+	fleetCompletedOrderId: string | null;
+	passengers: PersonnelPassenger[];
 	maintenance: ShipMaintenance;
 	action: ShipAction;
 	// Station-keeping: track a non-planet body (comet, moon) instead of orbiting host
@@ -546,6 +621,8 @@ export interface ShipEntry extends BaseEntry {
 	cargoHold: Record<string, number>;
 	missionOrders: MissionStep[];
 	missionOrderIndex: number;
+	missionTransferStepId?: string | null;
+	cargoTransfer?: { stepId: string; carryKg: number; movedUnits: number };
 }
 
 export type BodyEntry = PlanetEntry | CometEntry | ShipEntry;
@@ -595,26 +672,11 @@ export interface FuelCostResult {
 	transferDays: number;
 }
 
-export interface ThrottleResult {
+export interface ThrottleResult extends FuelCostResult {
 	accelG: number;
-	totalFuelKg: number;
-	transferDays: number;
 }
 
 // --- Ship design types ---
-
-export interface EngineDesign {
-	id: string;
-	name: string;
-	tierId: string;
-	powerPct: number;
-	sizeHS: number;
-	fuelMod: number;
-	accelG: number;
-	ispS: number;
-	massKg: number;
-	isCommercial: boolean;
-}
 
 export interface MissileDesign {
 	id: string;
@@ -655,31 +717,12 @@ export interface SensorDesign {
 	strength: number;
 }
 
-export interface ShipDesignComponent {
-	componentId: string;
-	count: number;
-}
-
-export interface ShipDesign {
-	id: string;
-	name: string;
-	engineDesignId: string;
-	engineCount: number;
-	components: ShipDesignComponent[];
-	dryMassKg: number;
-	fuelCapacityKg: number;
-	cargoCapacityKg: number;
-	crewCapacity: number;
-	maxSupplies: number;
-	sensorMultiplier: number;
-	accelG: number;
-	ispS: number;
-	armorHp: number;
-}
-
 // --- Ship state for transfer check ---
 
 export interface ShipPhysicsState {
+	/** Additional fuel per day for the installed power plants. */
+	opBurnKgPerDay?: number;
+	opBurnFactor?: number;
 	fuelKg: number;
 	dryMassKg: number;
 	accelG: number;
@@ -775,7 +818,9 @@ export interface NotificationPauseConfig {
 	"colony-blocked": boolean;
 	"colony-low-supplies": boolean;
 	"ship-built": boolean;
+	"fleet-diverted": boolean;
 	"scientist-graduated": boolean;
+	"personnel-graduated": boolean;
 }
 
 export interface AppState {
@@ -790,6 +835,7 @@ export interface AppState {
 	discoveredSystems: Map<string, DiscoveredSystem>;
 	masterRng: (() => number) | null;
 	randomClickCount: number;
+	personnelRngDraws: number;
 	BODIES: BodyData[] | null;
 	COMETS: CometData[] | null;
 	ASTEROID_BELTS: AsteroidBeltData[] | null;
@@ -808,6 +854,7 @@ export interface AppState {
 	repairMultiplier: number;
 	refuelMultiplier: number;
 	moraleMultiplier: number;
+	trainingMultiplier: number;
 	supplyMultiplier: number;
 	fuelBurnMultiplier: number;
 	// Depot quality (1.0 = 100% = standard facilities, eventually per-location)
@@ -815,6 +862,9 @@ export interface AppState {
 	shipIntents: Map<string, ShipIntent>;
 	colonies: Map<string, ColonyState>;
 	scientists: Map<string, ScientistState>;
+	officers: Map<string, OfficerState>;
+	administrators: Map<string, AdministratorState>;
+	fleets: Map<string, FleetState>;
 	researchProjects: Map<string, ColonyResearchProject>;
 	gameLog: GameLogEntry[];
 	researchedTechs: Set<string>;
@@ -823,7 +873,7 @@ export interface AppState {
 	missileDesigns: Map<string, MissileDesign>;
 	turretDesigns: Map<string, TurretDesign>;
 	sensorDesigns: Map<string, SensorDesign>;
-	designCounter: number;
+	idCounters: IdCounters;
 }
 
 // --- System data ---
@@ -842,15 +892,51 @@ export interface DiscoveredSystem {
 	systemData: SystemData;
 }
 
+export type IdCounters = Record<
+	| "design"
+	| "project"
+	| "scientist"
+	| "officer"
+	| "administrator"
+	| "fleet"
+	| "fleet-order"
+	| "ship"
+	| "notification"
+	| "command",
+	number
+>;
+
 // --- Saved state ---
 
 export interface SavedShipData {
+	id?: string;
+	designId?: string | null;
+	color?: string;
+	stats?: ShipStats;
+	dryMassKg?: number;
+	fuelCapacityKg?: number;
+	angle?: number;
+	orbitA?: number;
+	distance?: number;
+	position?: Vector3Like;
+	action?: ShipAction;
+	immediateCommand?: CommandEntry | null;
+	stationTarget?: string | null;
+	transferDisplayStart?: number;
+	transferDisplayDays?: number;
+	pendingTransfer?: PendingTransfer | null;
+	missionTransferStepId?: string | null;
+	cargoTransfer?: ShipEntry["cargoTransfer"];
 	name: string;
 	hostPlanetName: string;
 	fuelKg: number;
 	engineId: string;
 	crew: ShipCrew;
-	commander?: Commander;
+	commander?: Commander; // legacy saves
+	captainId?: string | null;
+	fleetId?: string | null;
+	fleetCompletedOrderId?: string | null;
+	passengers?: PersonnelPassenger[];
 	maintenance: ShipMaintenance;
 	commandTree: CommandTree;
 	keelDate?: number;
@@ -887,8 +973,12 @@ export interface SavedStateData {
 	randomClickCount: number;
 	discoveredSystems: Array<{ key: string; name: string; seed: number }>;
 	ships: SavedShipData[];
+	personnelRngDraws?: number;
 	colonies?: ColonyState[];
 	scientists?: ScientistState[];
+	officers?: OfficerState[];
+	administrators?: AdministratorState[];
+	fleets?: FleetState[];
 	researchProjects?: ColonyResearchProject[];
 	gameLog?: GameLogEntry[];
 	researchedTechs?: string[];
@@ -897,7 +987,12 @@ export interface SavedStateData {
 	missileDesigns?: MissileDesign[];
 	turretDesigns?: TurretDesign[];
 	sensorDesigns?: SensorDesign[];
-	designCounter?: number;
+	designCounter?: number; // legacy saves
+	idCounters?: IdCounters;
+	surveys?: { bodies: [string, SurveyState][]; asteroids: [string, SurveyState][] };
+	bodyAngles?: [string, number][];
+	shipIntents?: ShipIntent[];
+	firstSurveyCompleted?: boolean;
 }
 
 // --- Hohmann transfer result ---

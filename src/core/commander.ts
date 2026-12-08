@@ -8,11 +8,24 @@ import { distanceKmBetween } from "../math/transfer";
 import type { CommandCondition, CommandResult, Result, ShipEntry } from "../types";
 import { isSurveyable } from "../types";
 import { getNearestColonyForShip, hasColony } from "./colonies";
-import { checkCondition, evaluateCommandTree, hullCeiling } from "./commands";
+import {
+	checkCondition,
+	commandToResult,
+	evaluateCommandTree,
+	getHullWearAge,
+	hullCeiling,
+} from "./commands";
 import { findBody } from "./entities";
+import { getFleetDirective } from "./fleets";
 import { isTankerInboundFor } from "./intents";
+import { recordOfficerService, recordPersonnelHistory } from "./personnel";
 import { err, ok } from "./result";
-import { resolveShipPhysics, resolveShipSensorLevel } from "./ship-utils";
+import {
+	resolveAssignedCaptain,
+	resolveCommander,
+	resolveShipPhysics,
+	resolveShipSensorLevel,
+} from "./ship-utils";
 import { state } from "./state";
 import { computeSurveyPlan } from "./survey-planner";
 
@@ -26,7 +39,7 @@ const PREEMPTIVE_BUFFER = 0.3;
 
 /** Safety margin for fuel planning: low-caution commanders cut it close, high-caution want more buffer. */
 export function computeSafetyMargin(caution: number): number {
-	return 2.0 - caution * 0.7;
+	return 1.3 + 0.7 * Math.max(0, Math.min(1, caution));
 }
 const MALFUNCTION_LEARNING_RATE = 0.08;
 const EMERGENCY_RETURN_LEARNING_RATE = 0.05;
@@ -56,41 +69,12 @@ function checkConditionWithThreshold(
 	}
 }
 
-function commandToResult(
-	command: ShipEntry["commandTree"]["entries"][number]["command"],
-	target?: string,
-): CommandResult {
-	switch (command) {
-		case "survey-nearest":
-			return { action: "survey" };
-		case "transfer-to":
-			return { action: "transfer", target };
-		case "refuel":
-			return { action: "refuel" };
-		case "shore-leave":
-			return { action: "shore-leave" };
-		case "overhaul":
-			return { action: "overhaul" };
-		case "major-refit":
-			return { action: "major-refit" };
-		case "refuel-ship":
-			return { action: "refuel-ship" };
-		case "return-to-base":
-			return { action: "refuel" };
-		case "load-cargo":
-			return { action: "load-cargo" };
-		case "unload-cargo":
-			return { action: "unload-cargo" };
-		case "idle":
-			return { action: "idle" };
-	}
-}
-
 // --- Scored decision system ---
 
 interface ScoredAction {
 	action: CommandResult;
 	score: number;
+	safety?: boolean;
 }
 
 // --- Judgment overrides ---
@@ -110,18 +94,22 @@ export function checkPreemptiveService(
 		return null;
 	}
 
-	const j = ship.commander.caution;
+	const j = resolveCommander(ship).caution;
 
 	for (const entry of ship.commandTree.entries) {
 		if (!entry.enabled) continue;
 		const cond = entry.condition;
-		if (cond.type === "always") continue;
+		if (
+			cond.type === "always" ||
+			!isMaintenanceAction(commandToResult(entry.command, entry.target)?.action)
+		)
+			continue;
 
 		// Raise threshold based on commander caution
 		let effective = cond.threshold + (100 - cond.threshold) * j * PREEMPTIVE_BUFFER;
 		// Cap hull threshold at hull ceiling — can't demand more than the ship can achieve
 		if (cond.type === "hull-below") {
-			const ceiling = hullCeiling(ship.maintenance.totalAge, ship.maintenance.lastRefitAge);
+			const ceiling = hullCeiling(getHullWearAge(ship), ship.maintenance.lastRefitAge);
 			effective = Math.min(effective, ceiling);
 		}
 		if (checkConditionWithThreshold(cond.type, effective, ship)) {
@@ -151,7 +139,7 @@ function getConditionMetrics(
 	}
 }
 
-function isMaintenanceAction(action: CommandResult["action"]): boolean {
+function isMaintenanceAction(action: CommandResult["action"] | undefined): boolean {
 	return (
 		action === "refuel" ||
 		action === "overhaul" ||
@@ -191,7 +179,7 @@ function checkDeferMaintenance(
 	const maxLevel = resolveShipSensorLevel(ship);
 	if (!hasUnsurvedWorkAtHost(ship.hostPlanetName, maxLevel)) return null;
 
-	const j = ship.commander.initiative;
+	const j = resolveCommander(ship).initiative;
 	// Low-initiative commanders don't defer -- they follow orders literally
 	if (j < 0.2) return null;
 
@@ -237,6 +225,7 @@ function estimateReturnFuelKg(ship: ShipEntry): number | null {
 		ship.fuelCapacityKg,
 		state.fuelBurnMultiplier,
 		physics.fuelMod,
+		physics.opBurnKgPerDay,
 	);
 	return cost.totalFuelKg;
 }
@@ -267,12 +256,12 @@ function checkDeferRefuel(ship: ShipEntry, pendingResult: CommandResult): Comman
 	if (ship.shipState !== "orbiting") return null;
 	if (hasColony(ship.hostPlanetName)) return null;
 
-	if (ship.commander.initiative < 0.2) return null;
+	if (resolveCommander(ship).initiative < 0.2) return null;
 
 	const returnCost = estimateReturnFuelKg(ship);
 	if (returnCost == null) return null;
 
-	if (!shouldDeferRefueling(ship.fuelKg, returnCost, ship.commander.caution)) return null;
+	if (!shouldDeferRefueling(ship.fuelKg, returnCost, resolveCommander(ship).caution)) return null;
 
 	const maxLevel = resolveShipSensorLevel(ship);
 	if (!hasUnsurvedWorkAtHost(ship.hostPlanetName, maxLevel)) return null;
@@ -285,13 +274,13 @@ function checkDeferRefuel(ship: ShipEntry, pendingResult: CommandResult): Comman
 function scorePreemptiveService(ship: ShipEntry, base: CommandResult): ScoredAction | null {
 	const action = checkPreemptiveService(ship, base);
 	if (!action) return null;
-	return { action, score: 0.7 };
+	return { action, score: 0.7, safety: true };
 }
 
 function scoreHoldForTanker(ship: ShipEntry, base: CommandResult): ScoredAction | null {
 	const action = checkHoldForTanker(ship, base);
 	if (!action) return null;
-	return { action, score: 0.85 };
+	return { action, score: 0.85, safety: true };
 }
 
 function scoreDeferRefuel(ship: ShipEntry, base: CommandResult): ScoredAction | null {
@@ -299,7 +288,7 @@ function scoreDeferRefuel(ship: ShipEntry, base: CommandResult): ScoredAction | 
 	if (!action) return null;
 	const returnCost = estimateReturnFuelKg(ship);
 	if (returnCost == null) return { action, score: 0.6 };
-	const margin = computeSafetyMargin(ship.commander.caution);
+	const margin = computeSafetyMargin(resolveCommander(ship).caution);
 	const score = computeRefuelDeferralScore(ship.fuelKg, returnCost, margin);
 	return { action, score };
 }
@@ -310,17 +299,8 @@ function scoreDeferMaintenance(ship: ShipEntry, base: CommandResult): ScoredActi
 	return { action, score: 0.6 };
 }
 
-// --- The single decision entry point ---
-
-// The commander evaluates standing orders, then applies judgment via a scored candidate system.
-// Each override returns a score (0–1); the highest score wins. Base command scores 0.5.
-// Returns the final decision for the crew to execute, or err() if nothing to do.
-export function commanderDecide(ship: ShipEntry): Result<CommandResult> {
-	const [result, found] = evaluateCommandTree(ship);
-	if (!found) return err();
-
+function scoreDecision(ship: ShipEntry, result: CommandResult): ScoredAction {
 	const candidates: ScoredAction[] = [{ action: result, score: 0.5 }];
-
 	for (const scorer of [
 		scorePreemptiveService,
 		scoreHoldForTanker,
@@ -330,40 +310,113 @@ export function commanderDecide(ship: ShipEntry): Result<CommandResult> {
 		const scored = scorer(ship, result);
 		if (scored) candidates.push(scored);
 	}
+	return candidates.reduce((a, b) => (a.score >= b.score ? a : b));
+}
 
-	const best = candidates.reduce((a, b) => (a.score >= b.score ? a : b));
+type Directive =
+	| { source: "physical" }
+	| { source: "mission" }
+	| { source: "fleet"; command: CommandResult }
+	| { source: "immediate" | "safety" | "standing"; command: CommandResult };
 
-	// Side-effect: create survey plan when departing colony for survey work
-	if (best.action.action === "survey" && isAtColony(ship) && !ship.surveyPlan) {
-		ship.surveyPlan = computeSurveyPlan(ship);
+interface DirectiveOrders {
+	safety?: CommandResult | null;
+	fleet?: CommandResult | null;
+	standing?: CommandResult | null;
+}
+
+/** Resolve priority without mutating commands, missions, or the ship. */
+export function resolveShipDirective(ship: ShipEntry, orders: DirectiveOrders): Directive {
+	if (
+		ship.shipState !== "orbiting" ||
+		(ship.action.type && ship.action.type !== "idle") ||
+		ship.maintenance.hullIntegrity <= 0
+	)
+		return { source: "physical" };
+	const immediate = ship.immediateCommand;
+	if (immediate?.enabled)
+		return { source: "immediate", command: commandToResult(immediate.command, immediate.target) };
+	if (orders.safety) return { source: "safety", command: orders.safety };
+	const fleet = orders.fleet ?? getFleetDirective(ship);
+	if (fleet) return { source: "fleet", command: fleet };
+	if (ship.missionOrders[ship.missionOrderIndex]) return { source: "mission" };
+	return { source: "standing", command: orders.standing ?? { action: "idle" } };
+}
+
+export function getCommanderOrders(ship: ShipEntry): DirectiveOrders {
+	const [standing] = evaluateCommandTree(ship, false);
+	const fleet = getFleetDirective(ship);
+	const step = ship.missionOrders[ship.missionOrderIndex];
+	if (!step && !fleet) {
+		if (!standing) return {};
+		const decision = scoreDecision(ship, standing);
+		return decision.safety ? { safety: decision.action, standing } : { standing: decision.action };
 	}
 
-	return ok(best.action);
+	// Conditional service orders represent explicit safety thresholds; an
+	// unconditional service/transfer standing order is not a safety override.
+	const safetyEntry = ship.commandTree.entries.find(
+		(entry) =>
+			entry.enabled &&
+			entry.condition.type !== "always" &&
+			isMaintenanceAction(commandToResult(entry.command, entry.target)?.action) &&
+			checkCondition(entry.condition, ship),
+	);
+	if (safetyEntry) {
+		const service = scoreDecision(
+			ship,
+			commandToResult(safetyEntry.command, safetyEntry.target),
+		).action;
+		if (isMaintenanceAction(service.action)) return { safety: service, standing, fleet };
+	}
+	const departure: CommandResult | null =
+		fleet ??
+		(step?.type === "transfer-to" && step.target !== ship.hostPlanetName
+			? { action: "transfer", target: step.target }
+			: null);
+	return {
+		safety:
+			departure && (checkHoldForTanker(ship, departure) ?? checkPreemptiveService(ship, departure)),
+		fleet,
+		standing,
+	};
+}
+
+export function commanderDecide(ship: ShipEntry): Result<CommandResult> {
+	const [result, found] = evaluateCommandTree(ship);
+	if (!found) return err();
+	const best = ship.immediateCommand?.enabled ? result : scoreDecision(ship, result).action;
+	prepareCommanderAction(ship, best);
+	return ok(best);
+}
+
+export function prepareCommanderAction(ship: ShipEntry, command: CommandResult): void {
+	if (command.action === "survey" && isAtColony(ship) && !ship.surveyPlan) {
+		ship.surveyPlan = computeSurveyPlan(ship);
+	}
 }
 
 // --- Learning ---
 
-export function learnFromMalfunction(ship: ShipEntry): void {
-	ship.commander.caution = Math.min(
-		JUDGMENT_CAP,
-		ship.commander.caution + MALFUNCTION_LEARNING_RATE * (1 - ship.commander.caution),
+function learnCaution(ship: ShipEntry, rate: number, event: string): void {
+	const captain = resolveAssignedCaptain(ship);
+	if (!captain) return;
+	captain.caution = Math.max(
+		captain.caution,
+		Math.min(JUDGMENT_CAP, captain.caution + rate * (1 - captain.caution)),
 	);
+	recordPersonnelHistory(captain, event);
+}
+
+export function learnFromMalfunction(ship: ShipEntry): void {
+	learnCaution(ship, MALFUNCTION_LEARNING_RATE, `Malfunction aboard ${ship.data.name}`);
 }
 
 export function learnFromEmergencyReturn(ship: ShipEntry): void {
-	ship.commander.caution = Math.min(
-		JUDGMENT_CAP,
-		ship.commander.caution + EMERGENCY_RETURN_LEARNING_RATE * (1 - ship.commander.caution),
-	);
+	learnCaution(ship, EMERGENCY_RETURN_LEARNING_RATE, `Emergency return aboard ${ship.data.name}`);
 }
 
-const JUDGMENT_DRIFT_RATE = 0.002;
-
 export function incrementExperience(ship: ShipEntry): void {
-	ship.commander.experience++;
-	for (const axis of ["caution", "initiative"] as const) {
-		const v = ship.commander[axis];
-		if (v > 0.5) ship.commander[axis] = Math.max(0.5, v - JUDGMENT_DRIFT_RATE);
-		else if (v < 0.5) ship.commander[axis] = Math.min(0.5, v + JUDGMENT_DRIFT_RATE);
-	}
+	const captain = resolveAssignedCaptain(ship);
+	if (captain) recordOfficerService(captain);
 }

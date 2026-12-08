@@ -16,7 +16,7 @@ import { GameClock } from "../core/game-clock";
 import { invalidateIntentsCache, publishIntent } from "../core/intents";
 import { state } from "../core/state";
 import { advanceSurveyPlan, clearSurveyPlan, computeSurveyPlan } from "../core/survey-planner";
-import type { BodyEntry, ShipEntry } from "../types";
+import type { BodyEntry, Commander, ShipEntry } from "../types";
 
 function mockBody(name: string, x: number, z: number, surveyed = false): BodyEntry {
 	return {
@@ -31,7 +31,26 @@ function mockBody(name: string, x: number, z: number, surveyed = false): BodyEnt
 	} as unknown as BodyEntry;
 }
 
-function mockShip(name: string, x: number, z: number, overrides?: Partial<ShipEntry>): ShipEntry {
+function mockShip(
+	name: string,
+	x: number,
+	z: number,
+	overrides: Partial<ShipEntry> & { commander?: Commander } = {},
+): ShipEntry {
+	const { commander = { caution: 0.5, initiative: 0.5, experience: 0 }, ...rest } = overrides;
+	const captainId = `fixture-officer-${name}`;
+	state.officers.set(captainId, {
+		...commander,
+		id: captainId,
+		name: "Fixture Captain",
+		colonyBodyName: "Earth",
+		traits: [],
+		graduatedDay: 0,
+		history: [],
+		rank: "captain",
+		skills: { navigation: 0, survey: 0, engineering: 0, leadership: 0 },
+		assignment: { kind: "ship", shipName: name },
+	});
 	return {
 		data: { name, type: "Ship", color: "#f00" },
 		mesh: { position: { x, y: 0, z } },
@@ -46,7 +65,8 @@ function mockShip(name: string, x: number, z: number, overrides?: Partial<ShipEn
 		engineId: "conventional",
 		designId: null,
 		crew: { count: 10, morale: 100, lastShoreLeave: 0, deploymentLimit: 180 },
-		commander: { caution: 0.5, initiative: 0.5, experience: 0 },
+		captainId,
+		passengers: [],
 		maintenance: {
 			age: 0,
 			totalAge: 0,
@@ -85,7 +105,7 @@ function mockShip(name: string, x: number, z: number, overrides?: Partial<ShipEn
 		surveyPlan: null,
 		action: { type: null, commandId: null, startTime: 0, duration: 0, progress: 0 },
 		survey: { surveyLevel: 0, surveyDuration: 0, surveyProgress: 0 },
-		...overrides,
+		...rest,
 	} as unknown as ShipEntry;
 }
 

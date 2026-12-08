@@ -1,8 +1,10 @@
 import * as THREE from "three";
+import { drainCompletedShipbuilds } from "../core/colonies";
 import { findAsteroidEntity, findBody, findByMesh, rebuildEntityMaps } from "../core/entities";
-import { gameWarn, state } from "../core/state";
+import { gameWarn, restoreShipState, state } from "../core/state";
 import { commitTransferSim, completeTransferSim } from "../core/transfers";
 import { rngInt, seededRandom } from "../core/utils";
+import type { ShipStats } from "../data/ship-designs";
 import { orbitSpeed } from "../math/orbit";
 import { ENGINE_TYPES } from "../math/ship-physics";
 import { computeTransferKnots, predictOrbitalPosition } from "../math/transfer";
@@ -11,6 +13,7 @@ import type {
 	AsteroidInfo,
 	BodyEntry,
 	MoonData,
+	SavedStateData,
 	ShipEntry,
 	Vector3Like,
 } from "../types";
@@ -276,6 +279,8 @@ interface ShipConfig {
 	hostPlanetName: string;
 	engineId?: string;
 	color?: string;
+	id?: string;
+	initialFuelKg?: number;
 	fuelCapacityKg?: number;
 	commandTree?: import("../types").CommandTree;
 	designId?: string;
@@ -286,6 +291,8 @@ interface ResolvedShipStats {
 	dryMassKg: number;
 	fuelCapacityKg: number;
 	maxSupplies: number;
+	crewCount: number;
+	designStats?: ShipStats;
 }
 
 function resolveShipConfigStats(
@@ -302,6 +309,23 @@ function resolveShipConfigStats(
 		dryMassKg: design?.dryMassKg ?? defaultEngine.dryMassKg,
 		fuelCapacityKg: design?.fuelCapacityKg ?? config.fuelCapacityKg ?? 50_000,
 		maxSupplies: design?.maxSupplies ?? 100,
+		crewCount: design?.crewRequired || design?.crewCapacity || 50,
+		designStats: design && copyDesignStats(design),
+	};
+}
+
+function copyDesignStats(design: ShipStats): ShipStats {
+	return {
+		dryMassKg: design.dryMassKg,
+		fuelCapacityKg: design.fuelCapacityKg,
+		cargoCapacityKg: design.cargoCapacityKg,
+		crewCapacity: design.crewCapacity,
+		crewRequired: design.crewRequired,
+		maxSupplies: design.maxSupplies,
+		sensorMultiplier: design.sensorMultiplier,
+		accelG: design.accelG,
+		ispS: design.ispS,
+		armorHp: design.armorHp,
 	};
 }
 
@@ -317,22 +341,32 @@ export function rollOverhaulsUntilRefit(seed: string): number {
 	return rngInt(seededRandom(hashName(seed)), 3, 5);
 }
 
+function resolveShipHost(hostName: string) {
+	const [body] = findBody(hostName);
+	if (body) return { entry: body, data: body.data };
+	const [hit] = findAsteroidEntity(hostName);
+	if (hit) {
+		const entry = asteroidProxy(hit.asteroid, hit.beltEntry);
+		return { entry, data: entry.data };
+	}
+	const planets = state.BODIES?.filter((candidate) => candidate.type === "Planet") ?? [];
+	const data =
+		planets.find((candidate) => candidate.name === hostName) ??
+		planets.reduce<(typeof planets)[number] | undefined>(
+			(best, planet) =>
+				!best || Math.abs(planet.distance - 1) < Math.abs(best.distance - 1) ? planet : best,
+			undefined,
+		);
+	return { entry: null, data };
+}
+
 export function createShip(config: ShipConfig): ShipEntry | undefined {
 	if (state.bodyMeshes.some((e) => e.data.name === config.name)) {
 		gameWarn(`Ship "${config.name}" already exists`);
 		return undefined;
 	}
 
-	// Find host planet by name; fall back to planet closest to 1 AU
-	const [hostPlanetEntry, hostFound] = findBody(config.hostPlanetName);
-	const planets = state.BODIES?.filter((b) => b.type === "Planet");
-	if (!hostFound && (!planets || planets.length === 0)) return undefined;
-	const homePlanetData = hostFound
-		? hostPlanetEntry.data
-		: (planets?.find((b) => b.name === config.hostPlanetName) ??
-			planets?.reduce((best, b) =>
-				Math.abs(b.distance - 1) < Math.abs(best.distance - 1) ? b : best,
-			));
+	const { entry: hostPlanetEntry, data: homePlanetData } = resolveShipHost(config.hostPlanetName);
 	if (!homePlanetData) return undefined;
 
 	const shipColor = config.color ?? "#bbbbbb";
@@ -368,6 +402,8 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 	const resolved = resolveShipConfigStats(config, defaultEngine);
 
 	const entry = {
+		id: config.id ?? `vessel-${++state.idCounters.ship}`,
+		designStats: resolved.designStats,
 		data: {
 			name: config.name,
 			type: "Ship" as const,
@@ -400,7 +436,7 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 		// Ship physics
 		engineId: resolved.engineId,
 		dryMassKg: resolved.dryMassKg,
-		fuelKg: resolved.fuelCapacityKg,
+		fuelKg: config.initialFuelKg ?? resolved.fuelCapacityKg,
 		fuelCapacityKg: resolved.fuelCapacityKg,
 		// Ship state
 		shipState: "orbiting" as const,
@@ -472,8 +508,11 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 			],
 		},
 		immediateCommand: null,
-		crew: { count: 50, morale: 100, lastShoreLeave: 0, deploymentLimit: 180 },
-		commander: { caution: 0.3, initiative: 0.3, experience: 0 },
+		crew: { count: resolved.crewCount, morale: 100, lastShoreLeave: 0, deploymentLimit: 180 },
+		captainId: null,
+		fleetId: null,
+		fleetCompletedOrderId: null,
+		passengers: [],
 		maintenance: {
 			age: 0,
 			totalAge: 0,
@@ -503,7 +542,7 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 	scene.add(entry.tailLine);
 
 	// Snap ship to host planet's station-keeping orbit on creation
-	if (hostFound) {
+	if (hostPlanetEntry) {
 		const pos = stationKeepingPosition(hostPlanetEntry, entry.angle);
 		mesh.position.set(pos.x, pos.y, pos.z);
 	}
@@ -513,23 +552,53 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 	return entry;
 }
 
-/** Callback invoked after transfer completes. Set by main.ts for command dispatch. */
-let onTransferCompleteHook: ((ship: ShipEntry) => void) | null = null;
+export function commissionCompletedShipbuilds(): ShipEntry[] {
+	const ships: ShipEntry[] = [];
+	for (const build of drainCompletedShipbuilds()) {
+		const ship = createShip({
+			name: build.name,
+			hostPlanetName: build.bodyName,
+			designId: build.designId,
+			initialFuelKg: build.fuelKg,
+		});
+		if (ship) ships.push(ship);
+	}
+	return ships;
+}
 
-export function setOnTransferComplete(hook: (ship: ShipEntry) => void): void {
+export function recreateSavedShips(saved: SavedStateData): void {
+	restoreShipState(saved, (ship) =>
+		createShip({
+			id: ship.id,
+			name: ship.name,
+			color: ship.color,
+			hostPlanetName: ship.hostPlanetName,
+			designId: ship.designId ?? undefined,
+			engineId: ship.engineId,
+			fuelCapacityKg: ship.fuelCapacityKg,
+		}),
+	);
+}
+
+/** Callback invoked after transfer completes. Set by main.ts for command dispatch. */
+let onTransferCompleteHook: ((ship: ShipEntry, arrivalTarget: string) => void) | null = null;
+
+export function setOnTransferComplete(
+	hook: (ship: ShipEntry, arrivalTarget: string) => void,
+): void {
 	onTransferCompleteHook = hook;
 }
 
 /** State-only transfer completion for background simulation. Does not update mesh position. */
 export function completeTransferState(entry: ShipEntry): void {
-	completeTransferSim(entry);
+	const targetBodyName = completeTransferSim(entry);
 
 	entry.trail.count = 0;
 	entry.trail.head = 0;
 	entry.trail.sampleAccum = 0;
 	entry.trail.line.geometry.setDrawRange(0, 0);
 
-	if (onTransferCompleteHook) onTransferCompleteHook(entry);
+	onTransferCompleteHook?.(entry, targetBodyName);
 }
 
 export function completeTransfer(entry: ShipEntry, entryAngle = 0): void {

@@ -135,6 +135,15 @@ export function findByMesh(mesh: object): BodyEntry | undefined {
 	return meshMap.get(mesh);
 }
 
+export function isRouteBody(entry: BodyEntry): boolean {
+	return !isShipEntry(entry) && entry.data.type !== "Star";
+}
+
+export function listRouteBodyNames(includeAsteroids = false): string[] {
+	const names = [...bodyMap.values()].filter(isRouteBody).map((entry) => entry.data.name);
+	return includeAsteroids ? [...names, ...asteroidMap.keys()] : names;
+}
+
 export function listShips(): ShipEntry[] {
 	const ships: ShipEntry[] = [];
 	for (const entry of bodyMap.values()) {

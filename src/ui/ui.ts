@@ -1,14 +1,7 @@
 import * as THREE from "three";
 import { findAsteroidEntity, findBody, findShip } from "../core/entities";
-import { addNotification, getUnreadCount, markAllRead, markRead } from "../core/notifications";
-import {
-	formatDateTime,
-	gameLog,
-	saveState,
-	simTimeToDate,
-	state,
-	truncateDate,
-} from "../core/state";
+import { getUnreadCount, markAllRead, markRead } from "../core/notifications";
+import { formatDateTime, gameLog, simTimeToDate, state, truncateDate } from "../core/state";
 import { generateSystem } from "../data/system-generator";
 import {
 	bodyScaleFactor,
@@ -18,11 +11,21 @@ import {
 } from "../math/visual";
 import { labelColor } from "../rendering/bodies";
 import { camera, labelContainer, setAntialias, ZOOM_BASE } from "../rendering/scene";
-import type { BodyEntry, CategoryKey, CategoryVisibility, ShipEntry, SystemData } from "../types";
+import type {
+	BodyEntry,
+	CategoryKey,
+	CategoryVisibility,
+	SavedStateData,
+	ShipEntry,
+	SystemData,
+} from "../types";
 import { isShipEntry, isSurveyable } from "../types";
 import { closeDesignViewer, isDesignViewerOpen, openDesignViewer } from "./design-viewer";
+import { openFleetPanel, updateFleetPanel } from "./fleet-panel";
+import { openPersonnelPanel } from "./personnel-panel";
 import { closeResearchViewer, isResearchViewerOpen, openResearchViewer } from "./research-viewer";
 import { closeResourceViewer, isResourceViewerOpen, openResourceViewer } from "./resource-viewer";
+import { setupSaveControls } from "./save-controls";
 import { recenterOnStar, selectBody } from "./selection";
 
 // --- Body list panel ---
@@ -56,8 +59,12 @@ function buildBodyListItem(entry: BodyEntry): HTMLDivElement {
 	item.className = "body-list-item";
 
 	const toggleSpan = !isShipEntry(entry) && hasMoons ? `<span class="moon-toggle">[+]</span>` : "";
-	item.innerHTML = `<span class="body-color-dot" style="background:${entry.data.color}"></span>
-        <span class="body-list-name">${entry.data.name}</span>${shipFuelHtml(entry)}${toggleSpan}`;
+	item.innerHTML = `<span class="body-color-dot"></span>
+        <span class="body-list-name"></span>${shipFuelHtml(entry)}${toggleSpan}`;
+	const dot = item.querySelector<HTMLElement>(".body-color-dot");
+	const name = item.querySelector<HTMLElement>(".body-list-name");
+	if (dot) dot.style.backgroundColor = entry.data.color;
+	if (name) name.textContent = entry.data.name;
 
 	if (isShipEntry(entry)) {
 		const spanEl = item.querySelector(".ship-fuel-pct") as HTMLSpanElement;
@@ -89,6 +96,7 @@ function buildMoonSublist(moons: BodyEntry[]): HTMLDivElement {
 
 export function buildBodyList(): void {
 	shipFuelSpans.clear();
+	bodyListNameSpans.clear();
 	bodyListEl.innerHTML = "";
 
 	const groups: Record<string, BodyEntry[]> = {};
@@ -621,6 +629,7 @@ export function updateHUD(camDist: number): void {
 	}
 	updateSurveyDisplay();
 	updateNotifBadge();
+	updateFleetPanel();
 }
 
 // --- Perf timing overlay ---
@@ -714,7 +723,10 @@ function handleDebugStepKey(
 	});
 }
 
-export function setupUI(loadSystem: (systemData: SystemData) => void): void {
+export function setupUI(
+	loadSystem: (systemData: SystemData) => void,
+	continueGame: (saved: SavedStateData) => boolean,
+): void {
 	_loadSystem = loadSystem;
 
 	// System switcher
@@ -742,11 +754,9 @@ export function setupUI(loadSystem: (systemData: SystemData) => void): void {
 		else openDesignViewer();
 	});
 
-	// Manual save
-	document.getElementById("btn-save")?.addEventListener("click", () => {
-		saveState();
-		addNotification("info", "Game saved.");
-	});
+	document.getElementById("btn-fleets")?.addEventListener("click", () => openFleetPanel());
+	document.getElementById("btn-personnel")?.addEventListener("click", openPersonnelPanel);
+	setupSaveControls(continueGame);
 
 	// Handle body selection from resource viewer popout
 	window.addEventListener("rv-select-body", ((e: CustomEvent<string>) => {
@@ -944,6 +954,9 @@ const NOTIF_ICONS: Record<string, string> = {
 	"ship-destroyed": "X",
 	"transfer-complete": "\u2192",
 	"action-complete": "\u25cf",
+	"fleet-diverted": "\u26a0",
+	"scientist-graduated": "G",
+	"personnel-graduated": "G",
 };
 
 function renderNotifDropdown(dropdown: HTMLElement): void {
@@ -972,9 +985,8 @@ function renderNotifDropdown(dropdown: HTMLElement): void {
 		const icon = NOTIF_ICONS[notif.type] ?? "?";
 
 		entry.innerHTML =
-			`<span class="notif-time">${timeStr}</span>` +
-			`<span class="notif-icon">${icon}</span>` +
-			`${notif.message}`;
+			`<span class="notif-time">${timeStr}</span>` + `<span class="notif-icon">${icon}</span>`;
+		entry.append(notif.message);
 
 		entry.addEventListener("click", () => {
 			markRead(notif.id);

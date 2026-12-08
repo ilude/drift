@@ -7,7 +7,7 @@ import { computeSafetyMargin } from "./commander";
 import { collectAsteroidCandidates, collectBodyCandidates } from "./commands";
 import { findBody } from "./entities";
 import { clearIntent, getClaimedTargets, publishIntent } from "./intents";
-import { resolveShipPhysics, resolveShipSensorLevel } from "./ship-utils";
+import { resolveCommander, resolveShipPhysics, resolveShipSensorLevel } from "./ship-utils";
 import { state } from "./state";
 
 const AVG_SURVEY_DAYS = 10;
@@ -84,7 +84,13 @@ function simulateTour(
 	accelG: number,
 	fuelBudgetKg: number,
 	daysBudget: number,
-	physics: { ispS: number; dryMassKg: number; fuelCapacityKg: number; fuelMod: number },
+	physics: {
+		ispS: number;
+		dryMassKg: number;
+		fuelCapacityKg: number;
+		fuelMod: number;
+		opBurnKgPerDay?: number;
+	},
 	opMult: number,
 ): TourResult {
 	const remaining = [...candidates];
@@ -118,6 +124,7 @@ function simulateTour(
 			physics.fuelCapacityKg,
 			opMult,
 			physics.fuelMod,
+			physics.opBurnKgPerDay,
 		);
 
 		// Check return cost from this candidate
@@ -130,6 +137,7 @@ function simulateTour(
 			physics.fuelCapacityKg,
 			opMult,
 			physics.fuelMod,
+			physics.opBurnKgPerDay,
 		);
 
 		const projectedFuel = fuelUsed + hopCost.totalFuelKg + returnCost.totalFuelKg;
@@ -211,7 +219,13 @@ function computeReturnFuelKg(
 	colonyX: number,
 	colonyZ: number,
 	accelG: number,
-	physics: { ispS: number; dryMassKg: number; fuelCapacityKg: number; fuelMod: number },
+	physics: {
+		ispS: number;
+		dryMassKg: number;
+		fuelCapacityKg: number;
+		fuelMod: number;
+		opBurnKgPerDay?: number;
+	},
 	opMult: number,
 ): number {
 	if (targets.length === 0) return 0;
@@ -226,6 +240,7 @@ function computeReturnFuelKg(
 		physics.fuelCapacityKg,
 		opMult,
 		physics.fuelMod,
+		physics.opBurnKgPerDay,
 	);
 	return returnCost.totalFuelKg;
 }
@@ -235,7 +250,7 @@ function computeReturnFuelKg(
  * Returns null if fewer than 2 candidates or commander judgment too low.
  */
 export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
-	if (ship.commander.initiative < 0.15) return null;
+	if (resolveCommander(ship).initiative < 0.15) return null;
 
 	const candidates = collectPlanCandidates(ship);
 	if (candidates.length < MIN_PLAN_TARGETS) return null;
@@ -253,7 +268,7 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 	const physics = resolveShipPhysics(ship);
 	const opMult = state.fuelBurnMultiplier;
 	// Safety margin: cautious commanders want larger margins
-	const margin = computeSafetyMargin(ship.commander.caution); // 1.3x–2.0x
+	const margin = computeSafetyMargin(resolveCommander(ship).caution); // 1.3x–2.0x
 
 	// Days budget: time until morale drops to threshold
 	const moraleThreshold = getMoraleThreshold(ship);
@@ -265,6 +280,7 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 		dryMassKg: physics.dryMassKg,
 		fuelCapacityKg: ship.fuelCapacityKg,
 		fuelMod: physics.fuelMod,
+		opBurnKgPerDay: physics.opBurnKgPerDay,
 	};
 
 	const tours = THROTTLE_LEVELS.map((fraction) => {

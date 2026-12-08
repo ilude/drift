@@ -113,17 +113,34 @@ Record of why things work the way they do. Goals, rationale, and trade-offs — 
 **Phase 0 scope:** Colony placement (flag on body), workforce allocation, quality calculation, mining/construction/research ticks. No cross-colony trade or inter-system logistics yet.
 **Installation types accepted:** `repair-yard`, `fuel-depot`, `mine`, `lab`, `academy`, `construction-factory`, `storage`, `shipyard`. Construction queue with BP-based progress. Research queue consuming scientist-hours.
 
+### Education and local personnel
+Schools raise academy throughput and starting graduate skills with diminishing returns. Academies count as training slots and focus on one track at a time; changing tracks restarts progress. Naval training also benefits from shipyards and repair yards. Research labs (`research-lab`) provide local slots, with a per-scientist cap that grows with completed work up to eight.
+
+Ship captains and colony administrators are optional local appointments. Vacant ships use neutral acting command. Named officers retain skills and service when reassigned. Personnel transfers use spare berths on a real ship, release previous assignments at boarding and disembark only on arrival at the named colony. The player still sets the ship's route. Save version 11 persists personnel, assignments, academy progress and passengers; old abstract transfer requests no longer complete.
+
+### Governor and fleet command
+
+Governors provide colony quality bonuses capped at 25% per skill. Auto-Build is off by default and reviews only opted-in domains. One Governor job can wait behind all player construction and production. Disabling the policy does not cancel or reprioritize it.
+
+Persistent fleet orders pass member preflight before dispatch and use per-order completion records to advance the barrier. Personal missions remain intact. A safety diversion detaches the ship and suspends the order. Fleet Captains are local commodore appointments to fleet command and share half their skills, with an effective 50% cap per ship. Fleet-leg coordination reduces operational fuel only, through the shared route planner. Save v11 keeps the fleet's active barrier, outstanding hold or survey, and each member's recorded completion.
+
 ## Ship Design System
 
-### Aurora-Faithful Component Catalog (not sliders or templates)
+### Mission-first presets and a discrete component catalog
 **Goal:** Player agency over ship/engine design with genuine tradeoffs.
 **Why component catalog over sliders:** Sliders (percentage-based allocation) explore quickly and don't create enough "aha" moments for a game where ship design is a primary player system. Discrete component choices create more surprising emergent builds. Aurora's reference material confirms component-level design is where the deepest early-game decisions live.
-**Why not hybrid:** A hybrid (templates + key components + balance slider) was considered but rejected as a compromise that dilutes both approaches. Full catalog creates more depth even at the cost of higher learning curve, which is acceptable for Drift's target audience.
+**Presets are starting drafts:** Surveyor, Freighter, Tanker and Custom pick from unlocked parts instead of replacing the catalog with sliders. The three-pane designer keeps the revision library, editable draft and live mission checks visible together. Mission goals and yard material shortfalls do not block publishing a valid design.
+
+### Ship power and mounted survey suites
+
+**Separate modes:** Hotel load is always on. Drives draw auxiliary power in transit; only the best installed survey suite draws active power in survey mode. A design must cover both modes individually, not their sum. Exactly zero margin is allowed. A positive margin below 10% of supply is a warning.
+
+**Tradeoffs:** Plants add mass, crew and daily fuel draw without changing how thrust is calculated. Route previews and transfers use the same planner and include reactor fuel. Survey depth and scan speed come from the best installed suite, not the empire's sensor tech. Survey Automation remains empire-wide. A designed hull without a suite can navigate but cannot survey. Legacy ships without a design keep surface capability. Older published hulls can still fly as saved and can be revised to meet current publishing and queue requirements.
 
 ### Power Modifier Engine Design
 **Goal:** Engine customization within a tier — not just "pick the best engine."
-**Formula:** `accelG = base * p`, `ispS = base / sqrt(p)`, `massKg = base * p` where `p` is power modifier (0.5x–3.0x).
-**Why this formula:** Creates three-way tradeoff — high power gives more thrust but heavier engine AND worse fuel efficiency. `1/sqrt(p)` for Isp is a compromise between Aurora's harsher penalty and keeping the slider feel responsive. At p=2: double thrust, 1.41x mass, 0.71x efficiency.
+**Formula:** `accelG = tierAccelG * p`, with `p = powerPct / 100`. Isp is fixed by tier and mass is the selected drive size class times the tier's kg per class.
+**Fuel:** The base power multiplier is `fuelMod = p^2.5`. The engine applies the size discount `(1 - sizeHS / 100)`, clamps the result to at least 0.01, and applies a further 0.1× multiplier to commercial drives (size class 25+ at up to 50% power). The multiplier applies to rocket fuel, not operational burn.
 
 ### ShipPhysicsState: Resolved Values (not engine ID lookup)
 **Goal:** Keep math module pure — no state dependencies.

@@ -1,14 +1,15 @@
 import {
 	cancelResearchProject,
 	canResearchTech,
+	computeProjectRpPerDay,
 	queueResearchProjectForScientist,
 	RESEARCH_DEFS,
 	removeFromScientistQueue,
 	reorderScientistQueue,
 	setResearchPaused,
-	setScientistLabs,
 } from "../core/colonies";
 import { addNotification } from "../core/notifications";
+import { getFreeResearchLabs, setScientistLabs } from "../core/personnel";
 import { state } from "../core/state";
 import type { ColonyResearchProject } from "../types";
 
@@ -25,12 +26,12 @@ interface ColonyResearchInfo {
 interface ScientistSnapshot {
 	id: string;
 	name: string;
-	colonyBodyName: string;
+	colonyBodyName: string | null;
 	primaryCategory: string;
-	bonusPct: number;
+	categoryBonuses: Record<string, number>;
+	rpPerDay: number;
 	adminCap: number;
 	assignedLabs: number;
-	colonyLabs: number;
 	colonyAvailableLabs: number;
 	activeProjectTechId: string | null;
 	projectQueue: string[];
@@ -48,7 +49,7 @@ interface ProjectSnapshot {
 	progressRp: number;
 	totalRp: number;
 	progressPct: number;
-	annualRp: number;
+	rpPerDay: number;
 	etaDay: number | null;
 	status: "active" | "paused" | "queued";
 	queueIndex: number | null;
@@ -89,58 +90,20 @@ function getScientistName(id: string | null): string {
 	return state.scientists.get(id)?.name ?? "—";
 }
 
-function getColonyLabs(bodyName: string): number {
-	return state.colonies.get(bodyName)?.installations.lab ?? 0;
-}
-
-function computeUsedLabsByColony(): Map<string, number> {
-	const map = new Map<string, number>();
-	for (const scientist of state.scientists.values()) {
-		const prev = map.get(scientist.colonyBodyName) ?? 0;
-		map.set(scientist.colonyBodyName, prev + scientist.assignedLabs);
-	}
-	return map;
-}
-
-function computeRpPerDay(project: ColonyResearchProject): number {
-	if (project.paused || !project.leadScientistId) return 0;
-	const def = RESEARCH_DEFS.find((d) => d.id === project.techId);
-	if (!def) return 0;
-	const scientist = state.scientists.get(project.leadScientistId);
-	if (!scientist) return 0;
-	const colony = state.colonies.get(project.colonyBodyName);
-	if (!colony) return 0;
-	const labs = Math.min(scientist.assignedLabs, scientist.adminCap, colony.installations.lab);
-	if (labs <= 0) return 0;
-	const bonus = scientist.categoryBonuses[scientist.primaryCategory] ?? 0;
-	const inSpec = scientist.primaryCategory === def.category;
-	const multiplier = inSpec ? 1 + bonus * 4 : 1 + bonus;
-	return 5 * labs * multiplier;
-}
-
-function estimateEtaDay(project: ColonyResearchProject): number | null {
-	const rpPerDay = computeRpPerDay(project);
-	if (rpPerDay <= 0) return null;
-	const def = RESEARCH_DEFS.find((d) => d.id === project.techId);
-	if (!def) return null;
-	return state.simTime.days + (def.rpCost - project.progressRp) / rpPerDay;
-}
-
-function buildScientistSnapshots(usedLabsByColony: Map<string, number>): ScientistSnapshot[] {
-	return Array.from(state.scientists.values()).map((scientist) => {
-		const totalLabs = getColonyLabs(scientist.colonyBodyName);
-		const usedLabs = usedLabsByColony.get(scientist.colonyBodyName) ?? 0;
-		const bonus = scientist.categoryBonuses[scientist.primaryCategory] ?? 0;
+function buildScientistSnapshots(): ScientistSnapshot[] {
+	return [...state.scientists.values()].map((scientist) => {
+		const colony = state.colonies.get(scientist.colonyBodyName ?? "");
+		const project = state.researchProjects.get(scientist.activeProjectTechId ?? "");
 		return {
 			id: scientist.id,
 			name: scientist.name,
 			colonyBodyName: scientist.colonyBodyName,
 			primaryCategory: scientist.primaryCategory,
-			bonusPct: Math.round(bonus * 100),
+			categoryBonuses: { ...scientist.categoryBonuses },
+			rpPerDay: colony && project ? computeProjectRpPerDay(colony, project, scientist) : 0,
 			adminCap: scientist.adminCap,
 			assignedLabs: scientist.assignedLabs,
-			colonyLabs: totalLabs,
-			colonyAvailableLabs: Math.max(0, totalLabs - usedLabs),
+			colonyAvailableLabs: colony ? getFreeResearchLabs(colony) : 0,
 			activeProjectTechId: scientist.activeProjectTechId,
 			projectQueue: [...scientist.projectQueue],
 			isIdle: scientist.activeProjectTechId === null && scientist.projectQueue.length === 0,
@@ -148,12 +111,13 @@ function buildScientistSnapshots(usedLabsByColony: Map<string, number>): Scienti
 	});
 }
 
-function projectSnapshotFromActive(project: ColonyResearchProject): ProjectSnapshot {
+export function projectSnapshotFromActive(project: ColonyResearchProject): ProjectSnapshot {
 	const def = RESEARCH_DEFS.find((d) => d.id === project.techId);
 	const totalRp = def?.rpCost ?? 0;
 	const progressPct =
 		totalRp > 0 ? Math.min(100, Math.round((project.progressRp / totalRp) * 100)) : 0;
-	const rpPerDay = computeRpPerDay(project);
+	const colony = state.colonies.get(project.colonyBodyName);
+	const rpPerDay = colony ? computeProjectRpPerDay(colony, project) : 0;
 	return {
 		techId: project.techId,
 		techName: def?.name ?? project.techId,
@@ -165,8 +129,9 @@ function projectSnapshotFromActive(project: ColonyResearchProject): ProjectSnaps
 		progressRp: project.progressRp,
 		totalRp,
 		progressPct,
-		annualRp: Math.round(rpPerDay * 365),
-		etaDay: estimateEtaDay(project),
+		rpPerDay,
+		etaDay:
+			rpPerDay > 0 ? state.simTime.days + Math.max(0, totalRp - project.progressRp) / rpPerDay : null,
 		status: project.paused ? "paused" : project.leadScientistId ? "active" : "queued",
 		queueIndex: null,
 	};
@@ -191,14 +156,14 @@ function buildProjectSnapshots(): ProjectSnapshot[] {
 				techId,
 				techName: def.name,
 				category: def.category,
-				colonyBodyName: scientist.colonyBodyName,
+				colonyBodyName: scientist.colonyBodyName ?? "In transit",
 				leadScientistId: scientist.id,
 				leadScientistName: scientist.name,
 				assignedLabs: scientist.assignedLabs,
 				progressRp: 0,
 				totalRp: def.rpCost,
 				progressPct: 0,
-				annualRp: 0,
+				rpPerDay: 0,
 				etaDay: null,
 				status: "queued",
 				queueIndex,
@@ -240,27 +205,25 @@ function buildTechSnapshots(): TechSnapshot[] {
 	});
 }
 
-function buildColonyInfo(usedLabsByColony: Map<string, number>): ColonyResearchInfo[] {
+function buildColonyInfo(): ColonyResearchInfo[] {
 	const result: ColonyResearchInfo[] = [];
 	for (const colony of state.colonies.values()) {
 		if (colony.installations.lab <= 0) continue;
-		const used = usedLabsByColony.get(colony.bodyName) ?? 0;
 		result.push({
 			bodyName: colony.bodyName,
 			labCount: colony.installations.lab,
-			availableLabs: Math.max(0, colony.installations.lab - used),
+			availableLabs: getFreeResearchLabs(colony),
 		});
 	}
 	return result;
 }
 
 function buildSnapshot(): ResearchSnapshot {
-	const usedLabsByColony = computeUsedLabsByColony();
 	return {
-		scientists: buildScientistSnapshots(usedLabsByColony),
+		scientists: buildScientistSnapshots(),
 		projects: buildProjectSnapshots(),
 		techs: buildTechSnapshots(),
-		colonies: buildColonyInfo(usedLabsByColony),
+		colonies: buildColonyInfo(),
 		simTimeDays: state.simTime.days,
 	};
 }
@@ -275,8 +238,16 @@ export function isResearchViewerOpen(): boolean {
 	return popoutWindow !== null && !popoutWindow.closed;
 }
 
-export function openResearchViewer(): boolean {
-	if (isResearchViewerOpen()) {
+let focusRequest: { techId: string; sequence: number } | undefined;
+let focusSequence = 0;
+
+export function openResearchViewer({ focusTechId }: { focusTechId?: string } = {}): boolean {
+	const alreadyOpen = isResearchViewerOpen();
+	if (!alreadyOpen) cleanupPopout();
+	if (focusTechId && RESEARCH_DEFS.some((def) => def.id === focusTechId)) {
+		focusRequest = { techId: focusTechId, sequence: ++focusSequence };
+	}
+	if (alreadyOpen) {
 		popoutWindow?.focus();
 		pushResearchUpdate();
 		return true;
@@ -316,6 +287,7 @@ export function closeResearchViewer(): void {
 
 function cleanupPopout(): void {
 	popoutWindow = null;
+	focusRequest = undefined;
 	if (_tickInterval !== null) {
 		clearInterval(_tickInterval);
 		_tickInterval = null;
@@ -327,49 +299,83 @@ function cleanupPopout(): void {
 
 function pushResearchUpdate(): void {
 	if (!isResearchViewerOpen()) return;
-	popoutWindow?.postMessage({ type: "research-update", data: buildSnapshot() }, "*");
+	popoutWindow?.postMessage(
+		{ type: "research-update", data: buildSnapshot(), focus: focusRequest },
+		window.location.origin,
+	);
 }
 
 function onResearchStateChanged(): void {
 	pushResearchUpdate();
 }
 
-function handlePopoutMessage(event: MessageEvent): void {
-	if (!event.data || typeof event.data.type !== "string") return;
-	if (event.data.type === "ready") {
-		pushResearchUpdate();
-		return;
-	}
-	if (event.data.type !== "research-action") return;
+function queueOrderChange(scientist: string, from: unknown, to: unknown): boolean {
+	return (
+		typeof from === "number" &&
+		typeof to === "number" &&
+		Number.isSafeInteger(from) &&
+		Number.isSafeInteger(to) &&
+		reorderScientistQueue(scientist, from, to)
+	);
+}
 
-	const { action } = event.data as { action: string; [key: string]: unknown };
+function handleProjectAction(msg: Record<string, unknown>): boolean | string | undefined {
+	const { action, scientistId, techId, labs, paused } = msg;
+	if (typeof techId !== "string") return;
 	switch (action) {
 		case "assign-project":
-			queueResearchProjectForScientist(event.data.scientistId as string, event.data.techId as string);
-			if (typeof event.data.labs === "number") {
-				setScientistLabs(event.data.scientistId as string, event.data.labs as number);
+			if (typeof scientistId === "string" && (labs === undefined || typeof labs === "number")) {
+				const result = queueResearchProjectForScientist(scientistId, techId, labs);
+				return result.ok || result.message;
 			}
 			break;
 		case "cancel-project":
-			cancelResearchProject(event.data.techId as string);
-			break;
-		case "set-labs":
-			setScientistLabs(event.data.scientistId as string, event.data.labs as number);
-			break;
+			return cancelResearchProject(techId);
 		case "set-paused":
-			setResearchPaused(event.data.techId as string, event.data.paused as boolean);
-			break;
-		case "reorder-queue":
-			reorderScientistQueue(
-				event.data.scientistId as string,
-				event.data.fromIdx as number,
-				event.data.toIdx as number,
-			);
-			break;
-		case "remove-from-queue":
-			removeFromScientistQueue(event.data.scientistId as string, event.data.techId as string);
+			if (typeof paused === "boolean") return setResearchPaused(techId, paused);
 			break;
 	}
+}
+
+function handleScientistAction(msg: Record<string, unknown>): boolean | undefined {
+	const { action, scientistId, techId, labs, fromIdx, toIdx } = msg;
+	if (typeof scientistId !== "string") return;
+	switch (action) {
+		case "set-labs":
+			if (typeof labs === "number") return setScientistLabs(scientistId, labs);
+			break;
+		case "reorder-queue":
+			return queueOrderChange(scientistId, fromIdx, toIdx);
+		case "remove-from-queue":
+			if (typeof techId === "string") return removeFromScientistQueue(scientistId, techId);
+			break;
+	}
+}
+
+function isResearchMessage(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function handlePopoutMessage(event: MessageEvent<unknown>): void {
+	const msg = event.data;
+	if (
+		!popoutWindow ||
+		event.source !== popoutWindow ||
+		event.origin !== window.location.origin ||
+		!isResearchMessage(msg)
+	)
+		return;
+	if (msg.type === "ready") pushResearchUpdate();
+	if (msg.type !== "research-action") return;
+	const accepted = handleProjectAction(msg) ?? handleScientistAction(msg);
+	if (accepted === undefined) return;
+	const message =
+		typeof accepted === "string"
+			? accepted
+			: accepted
+				? ""
+				: "Research change rejected. Check the scientist, assignment and available labs.";
+	popoutWindow.postMessage({ type: "research-action-status", message }, window.location.origin);
 	pushResearchUpdate();
 }
 
@@ -531,6 +537,8 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
 .tech-table tr.selected td:first-child { border-left: 2px solid #55aa55; }
 .tech-table tr.state-locked { opacity: 0.35; cursor: default; }
 .tech-table tr.state-completed { opacity: 0.4; cursor: default; }
+.tech-table tr.selected { opacity: 1; }
+.tech-table tr.selected .tech-name-col { color: #aaffaa; }
 .tech-name-col { font-weight: 500; }
 .state-available .tech-name-col { color: #aaffaa; }
 .state-in-progress .tech-name-col { color: #ffdd88; }
@@ -624,6 +632,7 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
 </style>
 </head>
 <body>
+<div id="research-status" role="status"></div>
 
 <!-- Area 1: Colony sidebar -->
 <div id="colony-sidebar">
@@ -656,7 +665,7 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
           <th class="sortable" data-key="leader">Project Leader<span class="sort-ind"></span></th>
           <th class="sortable" data-key="bonus" style="text-align:right">Bonus%<span class="sort-ind"></span></th>
           <th class="sortable" data-key="labs" style="text-align:right">Labs<span class="sort-ind"></span></th>
-          <th class="sortable" data-key="annrp" style="text-align:right">Ann. RP<span class="sort-ind"></span></th>
+          <th class="sortable" data-key="rpday" style="text-align:right">RP/day<span class="sort-ind"></span></th>
           <th class="sortable" data-key="remaining" style="text-align:right">RP Remaining<span class="sort-ind"></span></th>
           <th class="sortable" data-key="days" style="text-align:right">Days Remaining<span class="sort-ind"></span></th>
           <th class="sortable" data-key="eta">Completion Date<span class="sort-ind"></span></th>
@@ -715,7 +724,7 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
         <table class="sci-table">
           <thead><tr>
             <th>Scientist</th><th>Colony</th><th>Specialization</th>
-            <th style="text-align:right">Bonus</th><th style="text-align:right">Max Labs</th>
+            <th style="text-align:right">Bonus</th><th style="text-align:right">Labs</th><th>Free</th><th>RP/day</th>
           </tr></thead>
           <tbody id="sci-tbody"></tbody>
         </table>
@@ -734,8 +743,10 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
       <div id="confirm-sci" class="cf-value placeholder">—</div>
     </div>
     <div class="cf-slot cf-labs-slot">
-      <div class="cf-label">Assign Labs</div>
-      <input class="labs-input" type="number" id="assign-input" min="0" value="0">
+      <label class="cf-label" for="assign-input">Scientist Labs</label>
+      <input class="labs-input" type="number" id="assign-input" min="0" step="1" value="0">
+      <button type="button" id="btn-set-labs" disabled>Set Labs</button>
+      <div id="lab-guidance" role="status"></div>
     </div>
     <button class="create-btn" id="btn-create" disabled>Create Project</button>
   </div>
@@ -745,7 +756,11 @@ input[type=checkbox] { accent-color: #88cc88; color-scheme: dark; }
 <script>
 let snap = { scientists: [], projects: [], techs: [], colonies: [], simTimeDays: 0 };
 let selectedTechId = null;
+let focusedTechId = null;
+let focusSequence = 0;
 let selectedSciId = null;
+let labInputScientistId = null;
+let labInputDirty = false;
 let selectedColony = null;
 let sortKey = 'eta';
 let sortDir = 1;
@@ -809,9 +824,9 @@ function getSortVal(p, key) {
     case 'tech': return p.techName;
     case 'colony': return p.colonyBodyName;
     case 'leader': return p.leadScientistName;
-    case 'bonus': return sci ? sci.bonusPct : 0;
+    case 'bonus': return sci?.categoryBonuses[p.category] ?? 0;
     case 'labs': return p.assignedLabs;
-    case 'annrp': return p.annualRp;
+    case 'rpday': return p.rpPerDay;
     case 'remaining': return p.totalRp - p.progressRp;
     case 'days': return p.etaDay == null ? Infinity : p.etaDay - snap.simTimeDays;
     case 'eta': return p.etaDay ?? Infinity;
@@ -846,7 +861,7 @@ function renderProjects() {
   let html = '';
   for (const p of sorted) {
     const sci = snap.scientists.find(s => s.id === p.leadScientistId);
-    const bonusPct = sci ? sci.bonusPct : 0;
+    const bonusPct = Math.round(100 * (sci?.categoryBonuses[p.category] ?? 0));
     const rpRemaining = Math.round(p.totalRp - p.progressRp);
     const daysRemaining = p.etaDay == null ? '—' : Math.max(0, Math.round(p.etaDay - snap.simTimeDays)).toLocaleString();
     const tag = \`<span class="status-tag tag-\${p.status}">\${p.status}</span>\`;
@@ -867,8 +882,8 @@ function renderProjects() {
       <td>\${p.colonyBodyName}</td>
       <td class="col-sci">\${p.leadScientistName}</td>
       <td class="col-num">\${bonusPct}%</td>
-      <td class="col-num">\${p.assignedLabs}</td>
-      <td class="col-num">\${p.annualRp.toLocaleString()}</td>
+      <td class="col-num">\${p.assignedLabs}\${sci ? " / " + sci.adminCap : ""}</td>
+      <td class="col-num" title="\${p.rpPerDay}">\${p.rpPerDay.toFixed(2)}</td>
       <td class="col-num">\${rpRemaining.toLocaleString()}</td>
       <td class="col-num">\${daysRemaining}</td>
       <td class="col-eta">\${formatDay(p.etaDay)}</td>
@@ -883,28 +898,29 @@ function renderProjects() {
   tbody.querySelectorAll('.btn-qi-up').forEach(btn => {
     btn.addEventListener('click', () => {
       const qi = Number(btn.dataset.qi);
-      window.opener?.postMessage({ type: 'research-action', action: 'reorder-queue', scientistId: btn.dataset.sci, fromIdx: qi, toIdx: qi - 1 }, '*');
+      window.opener?.postMessage({ type: 'research-action', action: 'reorder-queue', scientistId: btn.dataset.sci, fromIdx: qi, toIdx: qi - 1 }, location.origin);
     });
   });
   tbody.querySelectorAll('.btn-qi-dn').forEach(btn => {
     btn.addEventListener('click', () => {
       const qi = Number(btn.dataset.qi);
-      window.opener?.postMessage({ type: 'research-action', action: 'reorder-queue', scientistId: btn.dataset.sci, fromIdx: qi, toIdx: qi + 1 }, '*');
+      window.opener?.postMessage({ type: 'research-action', action: 'reorder-queue', scientistId: btn.dataset.sci, fromIdx: qi, toIdx: qi + 1 }, location.origin);
     });
   });
   tbody.querySelectorAll('.btn-pause').forEach(btn => {
     btn.addEventListener('click', () => {
-      window.opener?.postMessage({ type: 'research-action', action: 'set-paused', techId: btn.dataset.tid, paused: btn.dataset.paused !== '1' }, '*');
+      window.opener?.postMessage({ type: 'research-action', action: 'set-paused', techId: btn.dataset.tid, paused: btn.dataset.paused !== '1' }, location.origin);
     });
   });
   tbody.querySelectorAll('.btn-cancel').forEach(btn => {
     btn.addEventListener('click', () => {
-      window.opener?.postMessage({ type: 'research-action', action: 'cancel-project', techId: btn.dataset.tid }, '*');
+      window.opener?.postMessage({ type: 'research-action', action: 'cancel-project', techId: btn.dataset.tid }, location.origin);
     });
   });
 }
 
 function getTechVisible(t) {
+  if (t.id === focusedTechId) return true;
   const stateOk = t.state === 'available' || (showCompleted && t.state === 'completed');
   const catOk = activeCat === 'all' || t.category === activeCat;
   const matchOk = !matchingOnly || !selectedSciId || (() => {
@@ -971,7 +987,7 @@ function renderScientists() {
     return colonyOk && matchOk;
   });
   if (visible.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="empty-cell">No scientists available.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">No scientists available.</td></tr>';
     return;
   }
   let html = '';
@@ -988,10 +1004,12 @@ function renderScientists() {
     const activePart = activeNote ? \` <span style="color:#888855;font-size:9px;">[\${activeNote}]</span>\` : '';
     html += \`<tr class="\${(stateClass + sel).trim()}" data-sid="\${s.id}">
       <td class="\${nameClass.trim()}">\${s.name}\${activePart}</td>
-      <td>\${s.colonyBodyName}</td>
-      <td>\${s.primaryCategory}</td>
-      <td style="text-align:right">\${s.bonusPct}%</td>
-      <td style="text-align:right">\${s.adminCap}</td>
+      <td>\${s.colonyBodyName ?? "In transit"}</td>
+      <td>\${tech?.category ?? s.primaryCategory}</td>
+      <td style="text-align:right">\${Math.round(100 * (s.categoryBonuses[tech?.category ?? s.primaryCategory] ?? 0))}%</td>
+      <td style="text-align:right">\${s.assignedLabs} / \${s.adminCap}</td>
+      <td style="text-align:right">\${s.colonyAvailableLabs}</td>
+      <td style="text-align:right" title="\${s.rpPerDay}">\${s.rpPerDay.toFixed(2)}</td>
     </tr>\`;
   }
   tbody.innerHTML = html;
@@ -1025,14 +1043,28 @@ function updateConfirmStrip() {
   else { techEl.textContent = '—'; techEl.classList.add('placeholder'); }
   if (sci) { sciEl.textContent = sci.name; sciEl.classList.remove('placeholder'); }
   else { sciEl.textContent = '—'; sciEl.classList.add('placeholder'); }
-  if (sci) {
-    const suggested = sci.assignedLabs > 0 ? sci.assignedLabs : Math.min(1, sci.colonyAvailableLabs);
-    input.value = String(Math.min(suggested, sci.adminCap));
-    input.max = String(Math.min(sci.adminCap, sci.colonyLabs));
-  } else {
-    input.value = '0';
+  if ((sci?.id ?? null) !== labInputScientistId) {
+    labInputScientistId = sci?.id ?? null;
+    labInputDirty = false;
   }
-  btn.disabled = !(tech && sci);
+  const totalLabs = sci ? sci.assignedLabs + sci.colonyAvailableLabs : 0;
+  const max = sci ? Math.min(sci.adminCap, totalLabs) : 0;
+  input.max = String(max);
+  input.disabled = !sci?.colonyBodyName || max === 0;
+  if (!labInputDirty) {
+    const suggested = sci ? (sci.assignedLabs || Math.min(1, sci.colonyAvailableLabs)) : 0;
+    input.value = String(Math.min(suggested, max));
+  }
+  const validInput = input.value !== '' && input.validity.valid;
+  const busy = !!sci?.activeProjectTechId;
+  document.getElementById('btn-set-labs').disabled =
+    input.disabled || !validInput || input.valueAsNumber === sci.assignedLabs;
+  document.getElementById('lab-guidance').textContent =
+    sci?.colonyBodyName && totalLabs === 0 ? 'No free labs at ' + sci.colonyBodyName :
+    busy ? 'Queued projects use this scientist’s existing allocation. Use Set Labs to change it.' : '';
+  btn.textContent = busy ? 'Queue Project' : 'Create Project';
+  const hasLabs = busy ? sci.assignedLabs > 0 : validInput && input.valueAsNumber > 0;
+  btn.disabled = !(tech && tech.state !== 'completed' && sci?.colonyBodyName && totalLabs > 0 && hasLabs);
 }
 
 function render() {
@@ -1046,7 +1078,13 @@ function render() {
   updateConfirmStrip();
 }
 
+function clearResearchStatus() {
+  document.getElementById('research-status').textContent = '';
+}
+
 function selectTech(id) {
+  clearResearchStatus();
+  focusedTechId = null;
   selectedTechId = id;
   renderTechs();
   renderTechDetail();
@@ -1055,6 +1093,7 @@ function selectTech(id) {
 }
 
 function selectScientist(id) {
+  clearResearchStatus();
   selectedSciId = id;
   renderScientists();
   updateAvailCount();
@@ -1142,21 +1181,54 @@ document.getElementById('matching-only').addEventListener('change', e => {
   matchingOnly = e.target.checked; renderTechs(); renderScientists();
 });
 
+document.getElementById('assign-input').addEventListener('input', () => {
+  labInputDirty = true;
+  clearResearchStatus();
+  updateConfirmStrip();
+});
+document.getElementById('btn-set-labs').addEventListener('click', () => {
+  if (!selectedSciId) return;
+  const labs = document.getElementById('assign-input').valueAsNumber;
+  labInputDirty = false;
+  clearResearchStatus();
+  window.opener?.postMessage({ type: 'research-action', action: 'set-labs', scientistId: selectedSciId, labs }, location.origin);
+});
+
 document.getElementById('btn-create').addEventListener('click', () => {
   if (!selectedTechId || !selectedSciId) return;
-  const labs = Number(document.getElementById('assign-input').value) || 0;
-  window.opener?.postMessage({ type: 'research-action', action: 'assign-project', scientistId: selectedSciId, techId: selectedTechId, labs }, '*');
+  const sci = snap.scientists.find(s => s.id === selectedSciId);
+  const labs = sci?.activeProjectTechId ? sci.assignedLabs : document.getElementById('assign-input').valueAsNumber;
+  clearResearchStatus();
+  window.opener?.postMessage({ type: 'research-action', action: 'assign-project', scientistId: selectedSciId, techId: selectedTechId, labs }, location.origin);
   selectedTechId = null;
   selectedSciId = null;
   render();
 });
 
 window.addEventListener('message', e => {
-  if (e.data?.type === 'research-update') { snap = e.data.data; render(); }
+  if (e.source !== window.opener || e.origin !== location.origin || !e.data || typeof e.data !== 'object') return;
+  if (e.data.type === 'research-update' && Array.isArray(e.data.data?.projects) &&
+      Array.isArray(e.data.data?.scientists) && Array.isArray(e.data.data?.techs) && Array.isArray(e.data.data?.colonies)) {
+    snap = e.data.data;
+    const focus = e.data.focus;
+    const requested = focus?.sequence > focusSequence && snap.techs.find(t => t.id === focus.techId);
+    if (requested) {
+      focusSequence = focus.sequence;
+      focusedTechId = requested.id;
+      selectedTechId = requested.id;
+    }
+    render();
+    if (requested) {
+      document.querySelector('#tech-tbody tr.selected')?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
+  if (e.data.type === 'research-action-status' && typeof e.data.message === 'string') {
+    document.getElementById('research-status').textContent = e.data.message;
+  }
 });
 
 render();
-window.opener?.postMessage({ type: 'ready' }, '*');
+window.opener?.postMessage({ type: 'ready' }, location.origin);
 </script>
 </body>
 </html>`;

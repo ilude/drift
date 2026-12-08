@@ -170,6 +170,8 @@ export function computeTotalFuelCost(
 	fuelCapacityKg: number,
 	opBurnMultiplier = 1.0,
 	fuelMod = 1.0,
+	opBurnKgPerDay = 0,
+	opBurnFactor = 1,
 ): FuelCostResult {
 	const accelMS2 = accelG * G_ACCEL;
 	const dvKmS = brachistochroneDeltaVKm(distKm, accelMS2);
@@ -178,7 +180,8 @@ export function computeTotalFuelCost(
 	const transferDays = brachistochroneTimeKm(distKm, accelMS2);
 	const accelStress = 1 + Math.max(0, Math.log10(accelG)) * 0.15;
 	const opBurnKg =
-		(OP_BURN_RATE * fuelCapacityKg * transferDays * accelStress) / Math.max(0.01, opBurnMultiplier);
+		((OP_BURN_RATE * fuelCapacityKg * accelStress + opBurnKgPerDay) * transferDays * opBurnFactor) /
+		Math.max(0.01, opBurnMultiplier);
 	return {
 		rocketFuelKg,
 		opBurnKg,
@@ -187,10 +190,31 @@ export function computeTotalFuelCost(
 	};
 }
 
-/**
- * Binary-search for the highest acceleration a ship can afford for a transfer.
- * Returns null if even minimum acceleration exceeds the fuel budget.
- */
+const MIN_THROTTLE_G = 0.001;
+
+function minimumFuelAccel(
+	cost: (accelG: number) => FuelCostResult,
+	floor: number,
+	max: number,
+): number {
+	// Rocket fuel rises with acceleration; operational burn falls with leg duration.
+	let left = Math.log(floor);
+	let right = Math.log(max);
+	const fuelAt = (logAccel: number) => cost(Math.exp(logAccel)).totalFuelKg;
+	for (let i = 0; i < 48; i++) {
+		const a = left + (right - left) / 3;
+		const b = right - (right - left) / 3;
+		if (fuelAt(a) <= fuelAt(b)) right = b;
+		else left = a;
+	}
+	const candidate = Math.max(floor, Math.min(max, Math.exp((left + right) / 2)));
+	return [floor, max].reduce(
+		(best, edge) => (cost(edge).totalFuelKg < cost(best).totalFuelKg ? edge : best),
+		candidate,
+	);
+}
+
+/** Find the highest affordable throttle setting, including an interior feasible band. */
 export function findAffordableAccelG(
 	distKm: number,
 	ispS: number,
@@ -198,39 +222,105 @@ export function findAffordableAccelG(
 	fuelCapacityKg: number,
 	maxAccelG: number,
 	fuelBudgetKg: number,
-	opBurnMultiplier = 1.0,
-	fuelMod = 1.0,
-	minAccelG = 0.001,
+	opBurnMultiplier = 1,
+	fuelMod = 1,
+	minAccelG = MIN_THROTTLE_G,
+	opBurnKgPerDay = 0,
+	opBurnFactor = 1,
 ): ThrottleResult | null {
-	const fc = (accel: number) =>
-		computeTotalFuelCost(distKm, accel, ispS, dryMassKg, fuelCapacityKg, opBurnMultiplier, fuelMod);
+	const cost = (accelG: number) =>
+		computeTotalFuelCost(
+			distKm,
+			accelG,
+			ispS,
+			dryMassKg,
+			fuelCapacityKg,
+			opBurnMultiplier,
+			fuelMod,
+			opBurnKgPerDay,
+			opBurnFactor,
+		);
+	const at = (accelG: number) => ({ accelG, ...cost(accelG) });
+	if (!Number.isFinite(maxAccelG) || maxAccelG <= 0 || minAccelG <= 0 || !(fuelBudgetKg >= 0))
+		return null;
+	const fastest = at(maxAccelG);
+	if (fastest.totalFuelKg <= fuelBudgetKg) return fastest;
 
-	// Check if max accel is already affordable
-	const maxCost = fc(maxAccelG);
-	if (maxCost.totalFuelKg <= fuelBudgetKg) {
-		return {
-			accelG: maxAccelG,
-			totalFuelKg: maxCost.totalFuelKg,
-			transferDays: maxCost.transferDays,
-		};
-	}
-
-	// Check if even minimum accel is unaffordable
-	if (fc(minAccelG).totalFuelKg > fuelBudgetKg) return null;
-
-	// Binary search for the highest affordable acceleration
-	let lo = minAccelG;
+	const floor = Math.min(maxAccelG, minAccelG);
+	let lo =
+		cost(floor).totalFuelKg <= fuelBudgetKg ? floor : minimumFuelAccel(cost, floor, maxAccelG);
+	if (cost(lo).totalFuelKg > fuelBudgetKg) return null;
 	let hi = maxAccelG;
-	for (let i = 0; i < 20; i++) {
+	for (let i = 0; i < 30; i++) {
 		const mid = (lo + hi) / 2;
-		if (fc(mid).totalFuelKg <= fuelBudgetKg) {
-			lo = mid;
-		} else {
-			hi = mid;
-		}
+		if (cost(mid).totalFuelKg <= fuelBudgetKg) lo = mid;
+		else hi = mid;
 	}
-	const finalCost = fc(lo);
-	return { accelG: lo, totalFuelKg: finalCost.totalFuelKg, transferDays: finalCost.transferDays };
+	return at(lo);
+}
+
+type LegState = ShipPhysicsState & { fuelCapacityKg: number };
+
+export function planTransferLeg(
+	distKm: number,
+	ship: LegState,
+	opBurnMultiplier = 1,
+): ThrottleResult | null {
+	return findAffordableAccelG(
+		distKm,
+		ship.ispS,
+		ship.dryMassKg,
+		ship.fuelCapacityKg,
+		ship.accelG,
+		ship.fuelKg,
+		opBurnMultiplier,
+		ship.fuelMod,
+		MIN_THROTTLE_G,
+		ship.opBurnKgPerDay,
+		ship.opBurnFactor,
+	);
+}
+
+/** Reserve enough fuel to make the return leg before choosing the outbound throttle. */
+export function planRoundTrip(
+	outboundKm: number,
+	returnKm: number,
+	ship: LegState,
+	opBurnMultiplier = 1,
+) {
+	const fastest = planTransferLeg(outboundKm, ship, opBurnMultiplier);
+	if (!fastest) return null;
+	const planReturn = (spent: number) =>
+		planTransferLeg(returnKm, { ...ship, fuelKg: ship.fuelKg - spent }, opBurnMultiplier);
+	const returnLeg = planReturn(fastest.totalFuelKg);
+	if (returnLeg) return { outbound: fastest, returnLeg, outboundBudgetKg: ship.fuelKg };
+
+	const returnCost = (accelG: number) =>
+		computeTotalFuelCost(
+			returnKm,
+			accelG,
+			ship.ispS,
+			ship.dryMassKg,
+			ship.fuelCapacityKg,
+			opBurnMultiplier,
+			ship.fuelMod,
+			ship.opBurnKgPerDay,
+			ship.opBurnFactor,
+		);
+	const reserveAccelG = minimumFuelAccel(
+		returnCost,
+		Math.min(ship.accelG, MIN_THROTTLE_G),
+		ship.accelG,
+	);
+	const outboundBudgetKg = ship.fuelKg - returnCost(reserveAccelG).totalFuelKg;
+	const outbound = planTransferLeg(
+		outboundKm,
+		{ ...ship, fuelKg: outboundBudgetKg },
+		opBurnMultiplier,
+	);
+	if (!outbound) return null;
+	const slowerReturn = planReturn(outbound.totalFuelKg);
+	return slowerReturn ? { outbound, returnLeg: slowerReturn, outboundBudgetKg } : null;
 }
 
 // --- Engine presets (Trans-Newtonian) ---

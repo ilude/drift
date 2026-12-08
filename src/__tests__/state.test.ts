@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultGovernorPolicy } from "../core/governor";
 import {
 	formatDateTime,
 	loadSavedState,
@@ -545,6 +546,7 @@ describe("transfer state persistence", () => {
 						fuelDepot: 4,
 						mine: 2,
 						lab: 6,
+						school: 0,
 						academy: 2,
 						storage: 6,
 						shipyard: 1,
@@ -562,9 +564,11 @@ describe("transfer state persistence", () => {
 					constructionProjects: [],
 					productionProjects: [],
 					shipbuildProjects: [],
-					transferQueue: [],
+					academyTrack: "science",
 					massDriverTarget: null,
 					academyProgress: 0,
+					governorId: null,
+					governorPolicy: defaultGovernorPolicy(),
 				},
 			],
 		]) as typeof state.colonies;
@@ -650,6 +654,11 @@ describe("restoreColonyState — scientists and researchProjects", () => {
 					projectQueue: ["survey-automation"],
 					assignedLabs: 2,
 					adminCap: 3,
+					baseAdminCap: 3,
+					traits: [],
+					experience: 0,
+					graduatedDay: 0,
+					history: [],
 					categoryBonuses: {},
 					completedProjects: [],
 					experienceByCategory: {},

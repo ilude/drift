@@ -1,6 +1,13 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { resolveShipPhysics } from "../core/ship-utils";
+import { createShipDesign, getPresetDraft } from "../core/designs";
+import {
+	EARTH_MASS_KG,
+	getSurveyDuration,
+	resolveShipPhysics,
+	resolveShipSurveyProfile,
+} from "../core/ship-utils";
 import { state } from "../core/state";
+import type { ShipDesignComponent } from "../data/ship-designs";
 import type { ShipEntry } from "../types";
 
 function mockShip(overrides: Partial<ShipEntry> = {}): ShipEntry {
@@ -15,6 +22,9 @@ function mockShip(overrides: Partial<ShipEntry> = {}): ShipEntry {
 
 beforeEach(() => {
 	state.shipDesigns.clear();
+	state.engineDesigns.clear();
+	state.researchedTechs.clear();
+	state.surveyMultiplier = 1;
 });
 
 describe("resolveShipPhysics", () => {
@@ -27,6 +37,10 @@ describe("resolveShipPhysics", () => {
 	it("uses design accelG/ispS when designId resolves", () => {
 		state.shipDesigns.set("design-1", {
 			id: "design-1",
+			familyId: "design-1",
+			parentId: null,
+			revision: 1,
+			crewRequired: 10,
 			name: "Test Design",
 			engineDesignId: "eng-1",
 			engineCount: 1,
@@ -49,5 +63,50 @@ describe("resolveShipPhysics", () => {
 	it("falls back to engineId when designId is present but design not found", () => {
 		const physics = resolveShipPhysics(mockShip({ designId: "missing-design" }));
 		expect(physics.accelG).toBeGreaterThan(0);
+	});
+
+	it("adds the installed reactor fuel to daily operational burn", () => {
+		const ship = hull([{ componentId: "reactor-fission", count: 2 }]);
+		expect(resolveShipPhysics(ship).opBurnKgPerDay).toBe(12);
+	});
+});
+
+function hull(missionParts: readonly ShipDesignComponent[]) {
+	state.researchedTechs.add("advanced-telemetry");
+	state.researchedTechs.add("deep-scan-array");
+	const draft = getPresetDraft("custom");
+	const result = createShipDesign({
+		...draft,
+		components: [...draft.components, ...missionParts],
+	});
+	if (!result.ok) throw new Error(result.issues.map((issue) => issue.message).join("; "));
+	return mockShip({
+		designId: result.value.id,
+		crew: { morale: 100 } as ShipEntry["crew"],
+		maintenance: { hullIntegrity: 100 } as ShipEntry["maintenance"],
+	});
+}
+
+describe("mounted survey suites", () => {
+	it("allows surface surveys only for truly legacy ships without a design", () => {
+		expect(resolveShipSurveyProfile(mockShip())).toEqual({ level: 1, speedMult: 1 });
+		expect(resolveShipSurveyProfile(mockShip({ designId: "missing" })).level).toBe(0);
+		expect(resolveShipSurveyProfile(hull([]))).toEqual({ level: 0, speedMult: 1 });
+	});
+
+	it("uses the best mounted suite without stacking speed, even if all sensor techs are known", () => {
+		const basic = hull([{ componentId: "sensor-basic", count: 1 }]);
+		const improved = hull([{ componentId: "sensor-improved", count: 1 }]);
+		const deep = hull([
+			{ componentId: "reactor-fission", count: 1 },
+			{ componentId: "sensor-basic", count: 1 },
+			{ componentId: "sensor-deep", count: 2 },
+		]);
+		expect(resolveShipSurveyProfile(basic)).toEqual({ level: 1, speedMult: 1 });
+		expect(resolveShipSurveyProfile(improved)).toEqual({ level: 2, speedMult: 1.35 });
+		expect(resolveShipSurveyProfile(deep)).toEqual({ level: 3, speedMult: 1.75 });
+		expect(getSurveyDuration(EARTH_MASS_KG, basic, 1)).toBe(40);
+		expect(getSurveyDuration(EARTH_MASS_KG, improved, 1)).toBe(Math.ceil(40 / 1.35));
+		expect(getSurveyDuration(EARTH_MASS_KG, deep, 1)).toBe(Math.ceil(40 / 1.75));
 	});
 });

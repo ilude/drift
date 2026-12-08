@@ -7,9 +7,11 @@ import {
 	assembleFlatPack,
 	canAffordConstruction,
 	canAffordProduction,
+	cancelResearchProject,
 	cancelShipbuildProject,
 	computeColonyQualities,
 	computeColonyWorkforce,
+	computeProjectRpPerDay,
 	computeResearchProgress,
 	computeShipResourceCost,
 	computeSupplyDrain,
@@ -18,20 +20,25 @@ import {
 	consumeColonySupplies,
 	drainCompletedShipbuilds,
 	getColony,
+	getColonyBuildPointsPerDay,
 	getColonyResourceStock,
+	getConstructionProjectEtaDays,
 	getNearestColonyForShip,
-	getScientistsAtColony,
+	getProductionProjectEtaDays,
 	getShipbuildBpPerDay,
 	pauseShipbuildProject,
 	queueResearchProjectForScientist,
 	resetColonyWarningState,
 	seedStartingColonies,
-	setScientistLabs,
+	setResearchPaused,
 	tickColony,
 } from "../core/colonies";
 import { rebuildEntityMaps } from "../core/entities";
+import { defaultGovernorPolicy } from "../core/governor";
+import { getScientistsAtColony, setScientistLabs } from "../core/personnel";
 import { state } from "../core/state";
 import type { ColonyState, PlanetEntry, ShipEntry } from "../types";
+import { projectSnapshotFromActive } from "../ui/research-viewer";
 
 function mockPlanet(name: string, overrides: Partial<PlanetEntry> = {}): PlanetEntry {
 	return {
@@ -99,6 +106,7 @@ function makeColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 			fuelDepot: 1,
 			mine: 1,
 			lab: 3,
+			school: 0,
 			academy: 0,
 			storage: 1,
 			shipyard: 0,
@@ -112,8 +120,10 @@ function makeColony(bodyName: string, overrides: Partial<ColonyState> = {}): Col
 		constructionProjects: [],
 		productionProjects: [],
 		shipbuildProjects: [],
-		transferQueue: [],
+		academyTrack: "science",
 		academyProgress: 0,
+		governorId: null,
+		governorPolicy: defaultGovernorPolicy(),
 		...overrides,
 	};
 }
@@ -152,6 +162,7 @@ describe("colonies", () => {
 					fuelDepot: 2,
 					mine: 2,
 					lab: 2,
+					school: 0,
 					academy: 2,
 					storage: 2,
 					shipyard: 0,
@@ -177,6 +188,7 @@ describe("colonies", () => {
 					fuelDepot: 3,
 					mine: 3,
 					lab: 3,
+					school: 0,
 					academy: 3,
 					storage: 3,
 					shipyard: 0,
@@ -237,7 +249,7 @@ describe("colonies", () => {
 		const setLabs = setScientistLabs(scientist.id, 1);
 		expect(setLabs).toBe(true);
 		const queued = queueResearchProjectForScientist(scientist.id, "survey-automation");
-		expect(queued).toBe(true);
+		expect(queued.ok).toBe(true);
 
 		const [colony] = getColony("Earth");
 		tickColony(colony as ColonyState, 30);
@@ -272,6 +284,7 @@ describe("colonies", () => {
 				fuelDepot: 1,
 				mine: 0,
 				lab: 1,
+				school: 0,
 				academy: 0,
 				storage: 1,
 				shipyard: 0,
@@ -304,6 +317,7 @@ describe("colonies", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 0,
@@ -332,6 +346,7 @@ describe("colonies", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 0,
@@ -349,7 +364,7 @@ describe("colonies", () => {
 		expect(colony.installations.mine).toBe(0);
 		expect(colony.constructionProjects).toHaveLength(1);
 		const project = colony.constructionProjects[0];
-		expect(project.progressBp).toBeGreaterThanOrEqual(80);
+		expect(project.progressBp).toBe(0);
 	});
 
 	it("canAffordConstruction returns false when resources insufficient", () => {
@@ -383,6 +398,7 @@ describe("colonies", () => {
 				fuelDepot: 10,
 				mine: 10,
 				lab: 10,
+				school: 0,
 				academy: 10,
 				storage: 10,
 				shipyard: 10,
@@ -571,10 +587,19 @@ describe("shipbuilding", () => {
 	function makeShipDesign(dryMassKg: number) {
 		return {
 			id: "design-test",
+			familyId: "design-test",
+			parentId: null,
+			revision: 1,
+			crewRequired: 10,
 			name: "Test Ship",
 			engineDesignId: "eng-1",
 			engineCount: 1,
-			components: [],
+			components: [
+				{ componentId: "bridge-standard", count: 1 },
+				{ componentId: "crew-small", count: 1 },
+				{ componentId: "fuel-small", count: 1 },
+				{ componentId: "reactor-fission", count: 1 },
+			],
 			dryMassKg,
 			fuelCapacityKg: 10_000,
 			cargoCapacityKg: 0,
@@ -590,6 +615,18 @@ describe("shipbuilding", () => {
 	beforeEach(() => {
 		state.colonies.clear();
 		state.shipDesigns.clear();
+		state.engineDesigns.set("eng-1", {
+			id: "eng-1",
+			name: "Test Engine",
+			tierId: "conventional",
+			accelG: 0.1,
+			ispS: 10_000,
+			fuelMod: 1,
+			massKg: 60,
+			isCommercial: false,
+			powerPct: 100,
+			sizeHS: 1,
+		});
 		state.bodyMeshes = [mockPlanet("Earth")];
 		rebuildEntityMaps();
 		// drain any leftover completed builds from previous tests
@@ -618,6 +655,7 @@ describe("shipbuilding", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 1,
@@ -641,6 +679,7 @@ describe("shipbuilding", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 1,
@@ -677,6 +716,7 @@ describe("shipbuilding", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 1,
@@ -712,6 +752,7 @@ describe("shipbuilding", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 1,
@@ -747,6 +788,7 @@ describe("shipbuilding", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 1,
@@ -774,6 +816,7 @@ describe("shipbuilding", () => {
 		const design = makeShipDesign(500);
 		state.shipDesigns.set(design.id, design);
 		const colony = makeColony("Earth");
+		colony.installations.shipyard = 1;
 		state.colonies.set("Earth", colony);
 		addShipbuildProject(colony, design.id, "SS Cancel");
 		expect(colony.shipbuildProjects.length).toBe(1);
@@ -807,6 +850,7 @@ describe("automated mining + mass driver", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 0,
@@ -835,6 +879,7 @@ describe("automated mining + mass driver", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 0,
@@ -852,6 +897,7 @@ describe("automated mining + mass driver", () => {
 				fuelDepot: 1,
 				mine: 1,
 				lab: 3,
+				school: 0,
 				academy: 0,
 				storage: 1,
 				shipyard: 0,
@@ -882,6 +928,7 @@ describe("automated mining + mass driver", () => {
 				fuelDepot: 0,
 				mine: 0,
 				lab: 0,
+				school: 0,
 				academy: 0,
 				storage: 0,
 				shipyard: 0,
@@ -1031,5 +1078,113 @@ describe("supply consumption integration", () => {
 		tickColony(colony, 1);
 		const warning = state.notifications.find((n) => n.type === "colony-low-supplies");
 		expect(warning).toBeUndefined();
+	});
+});
+
+describe("ordered factory and research rates", () => {
+	beforeEach(() => {
+		state.bodyMeshes = [mockPlanet("Earth")];
+		state.researchedTechs.clear();
+		rebuildEntityMaps();
+		seedStartingColonies();
+	});
+
+	it("shares ordered BP caps and blocked jobs between simulation and ETAs", () => {
+		const colony = makeColony("Mars", {
+			stockpile: {
+				fuelKg: 0,
+				supplies: 500_000,
+				resources: { iron: 5000, copper: 5000, aluminum: 5000 },
+				flatPacked: {},
+			},
+		});
+		state.colonies.set(colony.bodyName, colony);
+		addConstructionProject(colony.bodyName, "research-lab", 1, 100); // blocked: no silicon
+		addConstructionProject(colony.bodyName, "mine", 1, 80);
+		addProductionProject(colony, "flat-mine", 1, 70);
+		const [blocked, mine] = colony.constructionProjects;
+		const [production] = colony.productionProjects;
+		const total = getColonyBuildPointsPerDay(colony);
+		expect(getConstructionProjectEtaDays(colony, blocked)).toBeNull();
+		expect(getConstructionProjectEtaDays(colony, mine)).toBeCloseTo(80 / (total * 0.8));
+		expect(getProductionProjectEtaDays(colony, production)).toBeCloseTo(100 / (total * 0.2));
+		tickColony(colony, 1);
+		expect(blocked.progressBp).toBe(0);
+		expect(mine.progressBp).toBeCloseTo(total * 0.8);
+		expect(production.progressBp).toBeCloseTo(total * 0.2);
+	});
+
+	it("uses identical quality and specialty RP in progress and the UI snapshot", () => {
+		const [colony] = getColony("Earth");
+		if (!colony) throw new Error("Fixture colony missing");
+		const [scientist] = getScientistsAtColony("Earth");
+		scientist.primaryCategory = "survey";
+		scientist.categoryBonuses.survey = 0.31;
+		expect(queueResearchProjectForScientist(scientist.id, "survey-automation", 1).ok).toBe(true);
+		const project = state.researchProjects.get("survey-automation");
+		if (!project) throw new Error("Fixture project missing");
+		const rate = computeProjectRpPerDay(colony, project);
+		expect(rate).toBeGreaterThan(0);
+		const snapshot = projectSnapshotFromActive(project);
+		expect(snapshot.rpPerDay).toBe(rate);
+		expect(snapshot.etaDay).toBeCloseTo(state.simTime.days + snapshot.totalRp / rate);
+		tickColony(colony, 0.25);
+		expect(project.progressRp).toBeCloseTo(rate * 0.25);
+	});
+
+	it("assigns atomically, releases labs on pause, and prevents double assignment on resume", () => {
+		const [scientist] = getScientistsAtColony("Earth");
+		expect(
+			queueResearchProjectForScientist(scientist.id, "survey-automation", scientist.adminCap + 1).ok,
+		).toBe(false);
+		expect(scientist.activeProjectTechId).toBeNull();
+		expect(scientist.projectQueue).toEqual([]);
+		expect(queueResearchProjectForScientist(scientist.id, "survey-automation", 1).ok).toBe(true);
+		const project = state.researchProjects.get("survey-automation");
+		if (!project) throw new Error("Fixture project missing");
+		project.progressRp = 12;
+		expect(setResearchPaused(project.techId, true)).toBe(true);
+		expect(scientist.assignedLabs).toBe(0);
+		expect(project.assignedLabs).toBe(0);
+		expect(queueResearchProjectForScientist(scientist.id, "mining-drills", 1).ok).toBe(true);
+		expect(setResearchPaused(project.techId, false)).toBe(false);
+		expect(project.paused).toBe(true);
+		expect(scientist.activeProjectTechId).toBe("mining-drills");
+		cancelResearchProject("mining-drills");
+		expect(setResearchPaused(project.techId, false)).toBe(true);
+		expect(project.progressRp).toBe(12);
+		expect(scientist.assignedLabs).toBe(1);
+	});
+
+	it("rejects zero labs and preserves a busy scientist's allocation when queuing another project", () => {
+		const [scientist] = getScientistsAtColony("Earth");
+		scientist.adminCap = 3;
+		const queue = (techId: string, labs: number) =>
+			queueResearchProjectForScientist(scientist.id, techId, labs);
+		expect(queue("survey-automation", 0)).toEqual({
+			ok: false,
+			message: "Assign at least one lab to queue a project.",
+		});
+		expect(scientist.projectQueue).toEqual([]);
+		expect(state.researchProjects.has("survey-automation")).toBe(false);
+		expect(queue("survey-automation", 2).ok).toBe(true);
+		expect(queue("mining-drills", 0).ok).toBe(false);
+		expect(queue("mining-drills", 1).ok).toBe(true);
+		expect(scientist.projectQueue).toEqual(["mining-drills"]);
+		expect(scientist.assignedLabs).toBe(2);
+		expect(state.researchProjects.get("survey-automation")?.assignedLabs).toBe(2);
+	});
+
+	it("keeps a temporarily locked queued project until its prerequisite is available", () => {
+		const [scientist] = getScientistsAtColony("Earth");
+		const [colony] = getColony("Earth");
+		if (!colony) throw new Error("Fixture colony missing");
+		expect(queueResearchProjectForScientist(scientist.id, "advanced-telemetry", 1).ok).toBe(true);
+		tickColony(colony, 1);
+		expect(scientist.projectQueue).toEqual(["advanced-telemetry"]);
+		state.researchedTechs.add("survey-automation");
+		tickColony(colony, 1);
+		expect(scientist.activeProjectTechId).toBe("advanced-telemetry");
+		expect(scientist.projectQueue).toEqual([]);
 	});
 });

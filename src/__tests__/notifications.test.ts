@@ -32,7 +32,9 @@ function resetState() {
 		"colony-blocked": false,
 		"colony-low-supplies": false,
 		"ship-built": false,
+		"fleet-diverted": false,
 		"scientist-graduated": false,
+		"personnel-graduated": false,
 	};
 	clearNotifications();
 }
@@ -210,11 +212,12 @@ describe("notifications", () => {
 			expect(state.notifications).toHaveLength(0);
 		});
 
-		it("resets id counter so next id starts fresh", () => {
+		it("keeps allocating unique IDs after clearing", () => {
 			addNotification("low-fuel", "msg1");
+			const id = state.notifications[0].id;
 			clearNotifications();
 			addNotification("low-fuel", "msg2");
-			expect(state.notifications[0].id).toBe(1);
+			expect(state.notifications[0].id).toBe(id + 1);
 		});
 	});
 

@@ -308,9 +308,18 @@ export function bodyAUFromPosition(body: BodyEntry): number {
  * Uses actual angular positions to compute chord distance in AU space,
  * so bodies on opposite sides of the star have the correct large distance.
  */
+function transferRadiusAU(body: BodyEntry): number {
+	return body.data.distance > 0 && !body.isMoon ? body.data.distance : bodyAUFromPosition(body);
+}
+
+/** Maximum separation for the same orbital radii used by the leg planner. */
+export function oppositionDistanceKm(a: BodyEntry, b: BodyEntry): number {
+	return (transferRadiusAU(a) + transferRadiusAU(b)) * AU_TO_KM;
+}
+
 export function distanceKmBetween(a: BodyEntry, b: BodyEntry): number {
-	const auA = a.data.distance > 0 && !a.isMoon ? a.data.distance : bodyAUFromPosition(a);
-	const auB = b.data.distance > 0 && !b.isMoon ? b.data.distance : bodyAUFromPosition(b);
+	const auA = transferRadiusAU(a);
+	const auB = transferRadiusAU(b);
 	const angleA = Math.atan2(a.mesh.position.z, a.mesh.position.x);
 	const angleB = Math.atan2(b.mesh.position.z, b.mesh.position.x);
 	const axAU = Math.cos(angleA) * auA;

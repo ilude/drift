@@ -64,7 +64,12 @@
         <span class="header-sep">|</span>
         <span class="header-clickable" id="btn-designs">Designs</span>
         <span class="header-sep">|</span>
+        <button type="button" class="header-clickable ctrl-btn" id="btn-fleets">Fleets</button>
+        <button type="button" class="header-clickable ctrl-btn" id="btn-personnel">Personnel</button>
+        <span class="header-sep">|</span>
         <span class="header-clickable" id="btn-save">Save</span>
+        <button type="button" class="header-clickable ctrl-btn" id="btn-load" aria-describedby="last-local-save" disabled>Load</button>
+        <span id="last-local-save"></span>
         <span style="flex:1"></span>
         <button type="button" class="header-btn" id="btn-pause">||</button>
         <button type="button" class="header-btn" id="btn-advance">>></button>
@@ -75,6 +80,15 @@
         <span id="time-display">2038-01-20</span>
         <span id="perf-display" class="hidden"></span>
     </div>
+
+    <dialog id="fleet-panel" class="operations-panel" aria-labelledby="fleet-title">
+        <header class="panel-header"><span id="fleet-title">Fleets</span><form method="dialog"><button type="submit" class="ctrl-btn" aria-label="Close fleets">Close</button></form></header>
+        <div class="operations-content"></div>
+    </dialog>
+    <dialog id="personnel-panel" class="operations-panel" aria-labelledby="personnel-title">
+        <header class="panel-header"><span id="personnel-title">Personnel Vacancies</span><form method="dialog"><button type="submit" class="ctrl-btn" aria-label="Close personnel vacancies">Close</button></form></header>
+        <div class="operations-content"></div>
+    </dialog>
 
     <div id="notif-dropdown" class="panel hidden" style="position:fixed; z-index:20; max-height:300px; overflow-y:auto; width:280px;"></div>
 
@@ -116,6 +130,20 @@
             <div id="info-crew-row" class="info-row hidden">
                 <span class="info-label">Crew</span>
                 <span id="info-crew-value"></span>
+            </div>
+            <div id="info-captain-row" class="info-row hidden">
+                <label class="info-label" for="info-captain-select">Captain:</label>
+                <div>
+                    <select id="info-captain-select" aria-label="Ship captain"></select>
+                    <button type="button" id="info-captain-auto" class="ctrl-btn">Auto-fill</button>
+                    <div id="info-captain-effects" class="colony-project-meta"></div>
+                    <div id="info-passengers" class="colony-project-meta"></div>
+                </div>
+            </div>
+            <div id="info-fleet-row" class="info-row hidden">
+                <span class="info-label">Fleet:</span>
+                <span id="info-fleet-status"></span>
+                <button type="button" id="info-fleet-open" class="ctrl-btn">Manage</button>
             </div>
             <div id="info-morale-row" class="info-row hidden">
                 <span class="info-label">Morale</span>
