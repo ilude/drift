@@ -11,7 +11,9 @@ bun install
 bun run dev
 ```
 
-Open http://localhost:5173 in your browser.
+Open http://localhost:5173 in your browser. A fresh Sol or generated system starts paused at its homeworld with no ships. Use **Launch Your Program** to build a Local Hopper for nearby survey and freight, or a System Surveyor for longer expeditions.
+
+To start with the original eight ships, choose **Sandbox: Fleet Demo** in the system menu or open http://localhost:5173/?start=fleet-demo. Use **Load** to resume a saved program.
 
 ## Commands
 

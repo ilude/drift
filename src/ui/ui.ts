@@ -6,6 +6,12 @@ import {
 	markRead,
 	resolveNotificationTarget,
 } from "../core/notifications";
+import {
+	CONTACT_COLORS,
+	type ContactKind,
+	type ContactPing,
+	getColonyBottleneckBadge,
+} from "../core/operations-map";
 import { formatDateTime, gameLog, simTimeToDate, state, truncateDate } from "../core/state";
 import { generateSystem } from "../data/system-generator";
 import {
@@ -15,6 +21,7 @@ import {
 	MOON_LOD_ZOOM,
 } from "../math/visual";
 import { labelColor } from "../rendering/bodies";
+import { setOperationsOverlayVisible } from "../rendering/rendering";
 import { camera, labelContainer, setAntialias, ZOOM_BASE } from "../rendering/scene";
 import type {
 	BodyEntry,
@@ -27,11 +34,12 @@ import type {
 import { isShipEntry, isSurveyable } from "../types";
 import { closeDesignViewer, isDesignViewerOpen, openDesignViewer } from "./design-viewer";
 import { openFleetPanel, updateFleetPanel } from "./fleet-panel";
+import { renderCharter } from "./frontier-panel";
 import { openPersonnelPanel } from "./personnel-panel";
 import { closeResearchViewer, isResearchViewerOpen, openResearchViewer } from "./research-viewer";
 import { closeResourceViewer, isResourceViewerOpen, openResourceViewer } from "./resource-viewer";
 import { setupSaveControls } from "./save-controls";
-import { recenterOnStar, selectAsteroid, selectBody } from "./selection";
+import { recenterOnStar, selectAsteroid, selectBody, selectOperationContact } from "./selection";
 
 // --- Body list panel ---
 
@@ -51,6 +59,53 @@ function handleBodyItemClick(e: MouseEvent, item: HTMLElement, entry: BodyEntry)
 const bodyListEl = document.getElementById("body-list") as HTMLElement;
 const shipFuelSpans = new Map<string, HTMLSpanElement>();
 const bodyListNameSpans = new Map<string, HTMLSpanElement>();
+const colonyBadges = new Map<string, string>();
+const CONTACT_LABELS: Record<ContactKind, string> = {
+	distress: "Distress",
+	anomaly: "Anomaly",
+	salvage: "Salvage",
+};
+let contactListKey = "";
+
+export function refreshColonyBottleneckBadges(): void {
+	colonyBadges.clear();
+	for (const colony of state.colonies.values()) {
+		const badge = getColonyBottleneckBadge(colony);
+		if (badge) colonyBadges.set(colony.bodyName, badge);
+	}
+}
+
+export function refreshContactBadges(contacts: ReadonlyMap<string, ContactPing>): void {
+	const section = document.getElementById("operation-contacts");
+	if (!section) return;
+	const key = JSON.stringify(
+		Array.from(contacts.values(), ({ bodyName, counts }) => [bodyName, counts]),
+	);
+	if (key === contactListKey && (section.childElementCount || !contacts.size)) return;
+	contactListKey = key;
+	section.replaceChildren();
+	for (const { bodyName, kind, count, counts } of contacts.values()) {
+		if (!findBody(bodyName)[1] && !findAsteroidEntity(bodyName)[1]) continue;
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = "body-list-item operation-contact-row";
+		button.title = Object.entries(counts)
+			.filter(([, n]) => n > 0)
+			.map(([kind, n]) => `${n} ${CONTACT_LABELS[kind as ContactKind].toLowerCase()}`)
+			.join(" · ");
+		const name = document.createElement("span");
+		name.className = "body-list-name";
+		name.textContent = bodyName;
+		const badge = document.createElement("span");
+		badge.className = "operation-contact-badge";
+		badge.style.color = CONTACT_COLORS[kind];
+		badge.textContent = `${CONTACT_LABELS[kind]}${count > 1 ? ` ×${count}` : ""}`;
+		button.append(name, badge);
+		button.addEventListener("click", () => selectOperationContact(bodyName));
+		section.appendChild(button);
+	}
+	section.classList.toggle("hidden", section.childElementCount === 0);
+}
 
 function shipFuelHtml(entry: BodyEntry): string {
 	if (!isShipEntry(entry)) return "";
@@ -107,6 +162,12 @@ export function buildBodyList(): void {
 	shipFuelSpans.clear();
 	bodyListNameSpans.clear();
 	bodyListEl.innerHTML = "";
+	const contacts = document.createElement("section");
+	contacts.className = "body-group hidden";
+	contacts.id = "operation-contacts";
+	contacts.setAttribute("aria-label", "Actionable contacts");
+	bodyListEl.appendChild(contacts);
+	contactListKey = "";
 
 	const groups: Record<string, BodyEntry[]> = {};
 	const groupOrder = ["Star", "Planet", "Dwarf Planet", "Centaur", "Asteroid", "Comet", "Ship"];
@@ -180,7 +241,8 @@ function rebuildSystemList(): void {
 	list.innerHTML = "";
 	state.discoveredSystems.forEach((sys, key) => {
 		const item = document.createElement("div");
-		item.className = `system-list-item${key === state.currentSystemKey ? " active" : ""}`;
+		const activeProgram = key === state.currentSystemKey && !state.isSandboxDemo;
+		item.className = `system-list-item${activeProgram ? " active" : ""}`;
 		item.textContent = sys.name;
 		item.addEventListener("click", () => switchToSystem(key));
 		list.appendChild(item);
@@ -190,26 +252,29 @@ function rebuildSystemList(): void {
 // loadSystem is passed in from main via setupUI
 let _loadSystem: ((systemData: SystemData) => void) | null = null;
 
-function switchToSystem(key: string): void {
-	if (key === state.currentSystemKey) return;
-	const sys = state.discoveredSystems.get(key);
-	if (!sys) return;
+function switchToSystem(key: string, discovery?: SystemData, seed?: number): boolean {
+	if (!_loadSystem || (key === state.currentSystemKey && !state.isSandboxDemo)) return false;
+	const system = discovery ?? state.discoveredSystems.get(key)?.systemData;
+	if (
+		!system ||
+		!window.confirm(
+			`Start a new program in ${system.name}? Unsaved progress in the current program will be lost.`,
+		)
+	)
+		return false;
+	if (discovery && seed !== undefined)
+		state.discoveredSystems.set(key, { name: system.name, seed, systemData: system });
 	state.currentSystemKey = key;
-	if (_loadSystem) _loadSystem(sys.systemData);
+	_loadSystem(system);
 	rebuildSystemList();
+	return true;
 }
 
-function discoverSystem(seed: number): void {
+function discoverSystem(seed: number): boolean {
 	const key = `seed-${seed}`;
-	if (!state.discoveredSystems.has(key)) {
-		const systemData = generateSystem(seed);
-		state.discoveredSystems.set(key, {
-			name: systemData.name,
-			seed,
-			systemData,
-		});
-	}
-	switchToSystem(key);
+	return state.discoveredSystems.has(key)
+		? switchToSystem(key)
+		: switchToSystem(key, generateSystem(seed), seed);
 }
 
 // --- Labels ---
@@ -252,7 +317,8 @@ function updateBodyLabelContent(
 	}
 	const bodyName = entry.data.name;
 	const orbitingShips = orbitingShipsAtBody.get(entry.data.name) || [];
-	let labelHtml = `<div style="line-height:1.2">${bodyName}`;
+	const badge = colonyBadges.get(bodyName);
+	let labelHtml = `<div style="line-height:1.2">${bodyName}${badge ? `<span class="colony-bottleneck-badge">${badge}</span>` : ""}`;
 	for (const ship of orbitingShips) {
 		labelHtml += `<div style="font-size:9px; color:#cccccc; margin-top:2px">${ship.data.name}</div>`;
 	}
@@ -637,6 +703,7 @@ export function updateHUD(camDist: number): void {
 		lastZoomText = zoomText;
 	}
 	updateSurveyDisplay();
+	renderCharter(document.getElementById("hud-charter"));
 	updateNotifBadge();
 	updateFleetPanel();
 }
@@ -735,6 +802,7 @@ function handleDebugStepKey(
 export function setupUI(
 	loadSystem: (systemData: SystemData) => void,
 	continueGame: (saved: SavedStateData) => boolean,
+	startFleetDemo: () => void,
 ): void {
 	_loadSystem = loadSystem;
 
@@ -766,6 +834,11 @@ export function setupUI(
 	document.getElementById("btn-fleets")?.addEventListener("click", () => openFleetPanel());
 	document.getElementById("btn-personnel")?.addEventListener("click", openPersonnelPanel);
 	setupSaveControls(continueGame);
+	document.getElementById("btn-fleet-demo")?.addEventListener("click", () => {
+		if (!window.confirm("Replace this session with the Sol Fleet Demo?")) return;
+		startFleetDemo();
+		document.getElementById("system-switcher-dropdown")?.classList.add("hidden");
+	});
 
 	// Handle body selection from resource viewer popout
 	window.addEventListener("rv-select-body", ((e: CustomEvent<string>) => {
@@ -777,7 +850,7 @@ export function setupUI(
 	document.getElementById("btn-discover")?.addEventListener("click", () => {
 		const seedStr = (document.getElementById("seed-input") as HTMLInputElement).value.trim();
 		if (!seedStr) return;
-		discoverSystem(hashString(seedStr));
+		if (!discoverSystem(hashString(seedStr))) return;
 		(document.getElementById("seed-input") as HTMLInputElement).value = "";
 		document.getElementById("system-switcher-dropdown")?.classList.add("hidden");
 	});
@@ -785,7 +858,7 @@ export function setupUI(
 	document.getElementById("btn-random")?.addEventListener("click", () => {
 		const seed = Math.floor((state.masterRng?.() ?? 0) * 2147483646) + 1;
 		state.randomClickCount++;
-		discoverSystem(seed);
+		if (!discoverSystem(seed)) return;
 		document.getElementById("system-switcher-dropdown")?.classList.add("hidden");
 	});
 
@@ -814,7 +887,7 @@ export function setupUI(
 	const speedListEl = document.getElementById("speed-list") as HTMLElement;
 	const pauseBtn = document.getElementById("btn-pause") as HTMLElement;
 	let activeScaleIndex = DEFAULT_SCALE_INDEX;
-	let paused = false;
+	let paused = state.timeSpeed === 0;
 
 	function updateSpeedBtn(): void {
 		speedBtn.textContent = paused ? "Paused ▾" : `${TIME_SCALES[activeScaleIndex].label} ▾`;
@@ -879,7 +952,7 @@ export function setupUI(
 	let savedPauseConfig: typeof state.notificationPauseConfig | null = null;
 
 	advanceBtn.addEventListener("click", () => {
-		savedPauseConfig = { ...state.notificationPauseConfig };
+		savedPauseConfig ??= { ...state.notificationPauseConfig };
 		for (const key of Object.keys(state.notificationPauseConfig) as Array<
 			keyof typeof state.notificationPauseConfig
 		>) {
@@ -954,6 +1027,7 @@ export function setupUI(
 // --- Notifications ---
 
 const NOTIF_ICONS: Record<string, string> = {
+	crisis: "!",
 	"survey-complete": "\u2713",
 	malfunction: "\u26a0",
 	"low-fuel": "F",
@@ -1002,8 +1076,11 @@ function renderNotifDropdown(dropdown: HTMLElement): void {
 		entry.addEventListener("click", () => {
 			markRead(notif.id);
 			const target = resolveNotificationTarget(notif);
-			if (target?.bodyEntry) selectBody(target.bodyEntry);
-			else if (target?.asteroidHit) {
+			if (target?.bodyEntry) {
+				selectBody(target.bodyEntry);
+				if (notif.type === "crisis" && notif.cause !== "outcome")
+					document.getElementById("info-crisis-card")?.scrollIntoView?.({ block: "nearest" });
+			} else if (target?.asteroidHit) {
 				const { asteroid, beltEntry } = target.asteroidHit;
 				selectAsteroid({ asteroid, belt: beltEntry.belt, index: asteroid.beltIndex ?? 0 });
 			} else if (notif.type === "ship-destroyed") openPersonnelPanel();
@@ -1159,12 +1236,16 @@ function setupViewMenu(): void {
 		recenterOnStar();
 		dropdown.classList.add("hidden");
 	});
-	content.appendChild(recenterRow);
+	content.prepend(recenterRow);
 
-	// Antialias toggle
-	const aaRow = document.createElement("div");
-	aaRow.className = "view-cat-toggles";
-	aaRow.style.padding = "5px 8px";
+	// Global map toggles
+	const aaRow = document.getElementById("view-global-toggles");
+	const overlayCb = document.querySelector<HTMLInputElement>("#view-overlays");
+	overlayCb?.addEventListener("change", () => {
+		setOperationsOverlayVisible(overlayCb.checked);
+		window.dispatchEvent(new Event("wake-render"));
+	});
+	if (overlayCb) setOperationsOverlayVisible(overlayCb.checked);
 	const aaLabel = document.createElement("label");
 	aaLabel.className = "view-toggle";
 	const aaCb = document.createElement("input");
@@ -1177,8 +1258,7 @@ function setupViewMenu(): void {
 	});
 	aaLabel.appendChild(aaCb);
 	aaLabel.appendChild(document.createTextNode(" Antialiasing"));
-	aaRow.appendChild(aaLabel);
-	content.appendChild(aaRow);
+	aaRow?.appendChild(aaLabel);
 
 	const sep = document.createElement("div");
 	sep.className = "view-menu-sep";

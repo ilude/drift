@@ -116,6 +116,19 @@ function createScientist(bodyName: string, schoolBonus: number, starter = false)
 	return scientist;
 }
 
+export function recordService(
+	person: PersonnelState,
+	event: string,
+	shipName?: string,
+	day = state.simTime.days,
+): void {
+	person.serviceRecord = [...(person.serviceRecord ?? []).slice(-19), { day, event, shipName }];
+}
+
+export function grantTrait(person: PersonnelState, trait: string): void {
+	if (!person.traits.includes(trait)) person.traits.push(trait);
+}
+
 export function getOfficerCautionLabel(caution: number): string {
 	return caution >= 0.6 ? "Cautious" : caution <= 0.35 ? "Bold" : "Measured";
 }
@@ -137,6 +150,24 @@ function createOfficer(bodyName: string, schoolBonus: number): OfficerState {
 		assignment: null,
 	};
 	state.officers.set(officer.id, officer);
+	return officer;
+}
+
+export function createRelicPilot(bodyName: string): OfficerState {
+	const officer = createOfficer(bodyName, 0.5);
+	officer.name = "Relic Pilot";
+	officer.rank = "captain";
+	officer.colonyBodyName = null;
+	officer.stranded = true;
+	return officer;
+}
+
+export function graduateCharterCommodore(bodyName: string): OfficerState {
+	const officer = createOfficer(bodyName, 1);
+	officer.rank = "captain";
+	officer.experience = 30;
+	promoteToCommodore(officer);
+	recordPersonnelHistory(officer, "Graduated under the Frontier Charter");
 	return officer;
 }
 
@@ -460,6 +491,8 @@ export function getCaptainCandidates(ship: ShipEntry, allowReassignment = false)
 		.filter(
 			(person) =>
 				!person.deceased &&
+				!person.stranded &&
+				(person.groundedUntilDay ?? 0) <= state.simTime.days &&
 				person.colonyBodyName === port &&
 				(!person.assignment ||
 					(allowReassignment && person.id !== ship.captainId && canReassignCommand(person, port))),
@@ -499,7 +532,7 @@ export function describeCommandCandidate(person: OfficerState | AdministratorSta
 		"caution" in person
 			? [
 					getOfficerCautionLabel(person.caution),
-					...(person.traits.includes("Hardened") ? ["Hardened"] : []),
+					...person.traits.filter((trait) => !["Cautious", "Measured", "Bold"].includes(trait)),
 				].join(", ")
 			: person.traits.join(", ");
 	return `${person.name} · ${rank} · ${topSkills}${traits ? ` · ${traits}` : ""}`;
@@ -575,6 +608,8 @@ export function assignCaptain(
 		(!canHaveCaptain(ship) ||
 			!next ||
 			next.deceased ||
+			next.stranded ||
+			(next.groundedUntilDay ?? 0) > state.simTime.days ||
 			next.colonyBodyName !== port ||
 			(next.assignment && (!allowReassignment || !releaseCommandForReassignment(next, port))))
 	)
@@ -661,7 +696,7 @@ export function getPersonnelTransports(bodyName: string): ShipEntry[] {
 	);
 }
 
-function findPerson(personId: string): Person | undefined {
+export function findPerson(personId: string): Person | undefined {
 	return (
 		state.scientists.get(personId) ??
 		state.officers.get(personId) ??
@@ -705,6 +740,7 @@ export function boardPersonnel(
 	if (
 		!person ||
 		person.deceased ||
+		person.stranded ||
 		!port ||
 		person.colonyBodyName !== port ||
 		destinationBodyName === port ||
@@ -720,36 +756,58 @@ export function boardPersonnel(
 	return true;
 }
 
-/** Resolve casualties before clearing the ship's roster. A staffed colony can recover survivors. */
+function finishRescue(person: Person, ship: ShipEntry, wreckName: string): void {
+	delete person.stranded;
+	grantTrait(person, "Survivor");
+	recordService(person, `Rescued from ${wreckName} by ${ship.data.name}`, ship.data.name);
+}
+
+function recordCasualty(
+	person: Person,
+	ship: ShipEntry,
+	location: string,
+	rescuePort: string | null,
+	rescuedFrom?: string,
+): void {
+	person.colonyBodyName = rescuePort;
+	if (rescuePort && rescuedFrom) finishRescue(person, ship, rescuedFrom);
+	else if (rescuePort) recordService(person, `Rescued at ${rescuePort}`, ship.data.name);
+	else {
+		delete person.stranded;
+		person.deceased = true;
+		recordService(person, `Died at ${location}`, ship.data.name);
+	}
+}
+
+/** Resolve the roster before clearing the ship. Only a remote orbital loss leaves survivors in a wreck. */
 export function recordShipLossPersonnel(
 	ship: ShipEntry,
 	location: string,
 	rescuePort: string | null,
+	wreck?: import("./wrecks").WreckState,
 ) {
 	const captain = state.officers.get(ship.captainId ?? "");
-	const passengers = (ship.passengers ?? []).flatMap(({ personId }) => {
-		const person = findPerson(personId);
-		return person ? [person] : [];
-	});
-	for (const person of new Set(captain ? [captain, ...passengers] : passengers)) {
-		const event = rescuePort ? `Rescued at ${rescuePort}` : `Died at ${location}`;
-		person.serviceRecord = [
-			...(person.serviceRecord ?? []).slice(-19),
-			{
-				day: state.simTime.days,
-				event,
-				shipName: ship.data.name,
-			},
-		];
-		person.colonyBodyName = rescuePort;
-		if (!rescuePort) person.deceased = true;
+	const passengers = new Map(
+		(ship.passengers ?? []).map((passenger) => [passenger.personId, passenger]),
+	);
+	const roster = new Set(passengers.keys());
+	if (captain) roster.add(captain.id);
+	for (const id of roster) {
+		const person = findPerson(id);
+		if (!person || person.deceased) continue;
+		if (wreck) {
+			person.colonyBodyName = null;
+			person.stranded = true;
+			wreck.strandedPersonIds.push(id);
+			recordService(person, `Stranded in ${wreck.name} at ${location}`, ship.data.name);
+		} else recordCasualty(person, ship, location, rescuePort, passengers.get(id)?.rescuedFrom);
 	}
 	if (captain?.assignment?.kind === "ship") captain.assignment = null;
 	ship.captainId = null;
 	ship.passengers = [];
 	return {
 		captainName: captain?.name ?? null,
-		passengerNames: passengers.map((person) => person.name),
+		passengerNames: [...passengers.keys()].flatMap((id) => findPerson(id)?.name ?? []),
 	};
 }
 
@@ -769,10 +827,11 @@ export function disembarkArrivingPersonnel(ship: ShipEntry, arrivalTarget: strin
 	)
 		return;
 	ship.passengers = ship.passengers.filter((passenger) => {
-		if (passenger.destinationBodyName !== arrivalTarget) return true;
+		if (!passenger.rescuedFrom && passenger.destinationBodyName !== arrivalTarget) return true;
 		const person = findPerson(passenger.personId);
-		if (person) {
+		if (person && !person.deceased) {
 			person.colonyBodyName = arrivalTarget;
+			if (passenger.rescuedFrom) finishRescue(person, ship, passenger.rescuedFrom);
 			recordPersonnelHistory(person, `Disembarked at ${arrivalTarget} from ${ship.data.name}`);
 		}
 		return false;

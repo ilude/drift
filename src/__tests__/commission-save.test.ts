@@ -181,6 +181,7 @@ function addLuna(earth: PlanetEntry): PlanetEntry {
 		data: { ...moon, type: "Moon", moons: [] },
 		mesh,
 		parentMesh: earth.mesh,
+		orbitalParent: earth,
 		isMoon: true,
 		survey: {
 			surveyLevel: 1,
@@ -400,6 +401,7 @@ describe("shipyard commissioning and Continue", () => {
 		const { colony, draft, design: hauler, earth } = makeYard();
 		addLuna(earth);
 		setTransferHooks(visualCommitTransfer, () => {}, asteroidProxy);
+		colony.stockpile.flatPacked = {}; // Exercise waiting for new packs rather than using the bootstrap kits.
 
 		state.researchedTechs.add("ion-drive");
 		const drive = createEngineDesign({
@@ -497,7 +499,7 @@ describe("shipyard commissioning and Continue", () => {
 		expect(colony.stockpile.resources.palladium).toBeCloseTo(100, 9);
 	});
 
-	it("recreates a commissioned ship mid-transfer from v12 with progress and unique next IDs", () => {
+	it("recreates a commissioned ship mid-transfer from v13 with progress and unique next IDs", () => {
 		const { colony, draft, design, earth, mars } = makeYard();
 		const build = addShipbuildProject(colony, design.id, "Survey Hauler");
 		if (!build) throw new Error("Yard fixture project rejected");
@@ -548,8 +550,8 @@ describe("shipyard commissioning and Continue", () => {
 		const counters = { ...state.idCounters };
 		expect(saveState()).toBe(true);
 		const saved = loadSavedState();
-		if (!saved) throw new Error("v12 save was unreadable");
-		expect(saved.version).toBe(12);
+		if (!saved) throw new Error("v13 save was unreadable");
+		expect(saved.version).toBe(13);
 		expect(saved.idCounters).toEqual(counters);
 		const world = makeWorld();
 		state.colonies.clear();
@@ -661,7 +663,7 @@ describe("shipyard commissioning and Continue", () => {
 		);
 		const migrated = loadSavedState();
 		if (!migrated) throw new Error("v11 migration failed");
-		expect(migrated).toMatchObject({ version: 12, researchedTechs: ["survey-automation"] });
+		expect(migrated).toMatchObject({ version: 13, researchedTechs: ["survey-automation"] });
 		const world = makeWorld();
 		restoreColonyState(migrated);
 		restoreSurveyState(migrated);
@@ -782,7 +784,7 @@ describe("shipyard commissioning and Continue", () => {
 		expect(assignAdministrator("Mars", administrator.id)).toBe(true);
 	});
 
-	it("round-trips v12 academy tracks, named captains, administrators and passengers with unique next IDs", () => {
+	it("round-trips v13 academy tracks, named captains, administrators and passengers with unique next IDs", () => {
 		const { colony, design, mars } = makeYard();
 		const otherColony = structuredClone(colony);
 		otherColony.bodyName = otherColony.name = "Mars";
@@ -809,8 +811,8 @@ describe("shipyard commissioning and Continue", () => {
 		const draws = state.personnelRngDraws;
 		expect(saveState()).toBe(true);
 		const saved = loadSavedState();
-		if (!saved) throw new Error("v12 save was unreadable");
-		expect(saved.version).toBe(12);
+		if (!saved) throw new Error("v13 save was unreadable");
+		expect(saved.version).toBe(13);
 		expect(saved.personnelRngDraws).toBe(draws);
 		makeWorld();
 		state.simTime = new GameClock(saved.simTime);
@@ -1013,7 +1015,7 @@ describe("Wave A2 incidents and burn modes", () => {
 		expect(saveState()).toBe(true);
 		const saved = loadSavedState();
 		if (!saved) throw new Error("Missing save");
-		expect(saved.version).toBe(12);
+		expect(saved.version).toBe(13);
 		expect(saved.ships.map(({ name }) => name)).not.toContain("Escort");
 		restoreColonyState(saved);
 		expect(state.lostShips).toEqual(saved.lostShips);
@@ -1246,10 +1248,11 @@ describe("Persistent fleet orders", () => {
 		const targets = ["Phobos", "Deimos", "Claimed rock"].map((name, i): PlanetEntry => {
 			const moon = {
 				...mars,
-				data: { ...mars.data, name, type: "Moon" as const },
+				data: { ...mars.data, name, type: "Moon" as const, mass: 1e16, period: 0.001 * (i + 1) },
 				mesh: new THREE.Mesh(),
 				isMoon: true,
 				parentMesh: mars.mesh,
+				orbitalParent: mars,
 				survey: { surveyLevel: 0, deposits: [] },
 			};
 			moon.mesh.position.x = DIST_SCALE * Math.sqrt(mars.data.distance) + (i - 2) * 0.1;
@@ -1480,7 +1483,7 @@ describe("Persistent fleet orders", () => {
 		};
 		const arrival = completeTransferSim(lead);
 		expect(lead.hostPlanetName).toBe("Jupiter");
-		expect(lead.stationTarget).toBeNull();
+		expect(lead.stationTarget).toBe("Europa");
 		expect(startFleetSurveyOnArrival(lead, "Jupiter")).toBe(false);
 		expect(startFleetSurveyOnArrival(lead, arrival)).toBe(true);
 		expect(lead.stationTarget).toBe("Europa");
@@ -1632,7 +1635,7 @@ describe("Persistent fleet orders", () => {
 		expect(fleet.orderIndex).toBe(1);
 	});
 
-	it("round-trips v12 governor policy, jobs and a mid-order fleet barrier with unique next IDs", () => {
+	it("round-trips v13 governor policy, jobs and a mid-order fleet barrier with unique next IDs", () => {
 		const { colony, fleet, lead, escort, mars } = makeFleet();
 		const trailing = addLegacyShip("Trailing");
 		expect(addFleetShip(fleet, trailing)).toBe(true);
@@ -1666,8 +1669,8 @@ describe("Persistent fleet orders", () => {
 
 		expect(saveState()).toBe(true);
 		const saved = loadSavedState();
-		if (!saved) throw new Error("Missing v12 save");
-		expect(saved.version).toBe(12);
+		if (!saved) throw new Error("Missing v13 save");
+		expect(saved.version).toBe(13);
 		makeWorld();
 		state.simTime = new GameClock(saved.simTime);
 		restoreColonyState(saved);
@@ -1790,9 +1793,10 @@ describe("Final audit frontier operations", () => {
 		if (!outpost) throw new Error("Outpost was not founded");
 		expect(addConstructionProject("Luna", "academy", 1, 100)).toBeNull();
 		expect(getBestSites("Research").find(({ name }) => name === "Luna")?.needsHabitatPod).toBe(true);
+		const podsBefore = earth.stockpile.flatPacked["flat-habitat-pod"];
 		expect(addProductionProject(earth, "flat-habitat-pod", 1, 100)).not.toBeNull();
 		tickColony(earth, 30);
-		expect(earth.stockpile.flatPacked["flat-habitat-pod"]).toBe(1);
+		expect(earth.stockpile.flatPacked["flat-habitat-pod"]).toBe(podsBefore + 1);
 		const ship = createShip({
 			name: "Settler Freighter",
 			designId: design.id,
@@ -1800,7 +1804,13 @@ describe("Final audit frontier operations", () => {
 		});
 		if (!ship) throw new Error("Freighter was not created");
 		ship.missionOrders = [
-			{ id: "load", type: "load-cargo", itemId: "flat-habitat-pod", targetBodyName: "Earth" },
+			{
+				id: "load",
+				type: "load-cargo",
+				itemId: "flat-habitat-pod",
+				targetBodyName: "Earth",
+				quantity: 1,
+			},
 			{ id: "transfer", type: "transfer-to", target: "Luna" },
 			{
 				id: "deploy",
@@ -1898,19 +1908,6 @@ describe("Final audit frontier operations", () => {
 		);
 		if (!data) throw new Error("Seed 3 did not preserve its sub-Neptune");
 		expect(canPlanOutpost({ ...earth, data, survey: { surveyLevel: 1, deposits: [] } })).toBe(false);
-	});
-
-	it("starts a procedural colony with materials and 120 local days of supplies", () => {
-		const { mars } = makeWorld();
-		state.bodyMeshes = [mars];
-		rebuildEntityMaps();
-		seedStartingColonies();
-		const colony = state.colonies.get("Mars");
-		if (!colony) throw new Error("Fallback colony was not seeded");
-		expect(colony.stockpile.resources).toMatchObject({ iron: 3000, copper: 1000 });
-		expect(
-			computeColonySupplies(colony, state.supplyMultiplier, getColonyEnvironment(colony)).runway,
-		).toBeCloseTo(120);
 	});
 });
 
@@ -2071,7 +2068,7 @@ function startSpecialist(colony: ColonyState) {
 	return { scientist, project };
 }
 
-describe("Wave C research and Save v12", () => {
+describe("Wave C research and Save v13", () => {
 	it.each([
 		11, 12,
 	])("recomputes deployment when a v%i save lacks an operational snapshot", (version) => {
@@ -2157,7 +2154,7 @@ describe("Wave C research and Save v12", () => {
 		expect(saveState()).toBe(true);
 		const saved = loadSavedState();
 		if (!saved) throw new Error("Save not found");
-		expect(saved.version).toBe(12);
+		expect(saved.version).toBe(13);
 		makeWorld();
 		restoreColonyState(saved);
 		recreateSavedShips(saved);

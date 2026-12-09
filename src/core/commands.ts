@@ -2,8 +2,9 @@
 // This is the "dumb computer" — it evaluates rules top-to-bottom without judgment.
 // The commander (commander.ts) interprets these results and applies judgment overrides.
 
+import { HEAVY_SHIELDING_HP, weatherOverlap } from "../math/hazards";
 import { burnAcceleration, fuelAfterStation, planTransferLeg } from "../math/ship-physics";
-import { distanceKmBetween } from "../math/transfer";
+import { canonicalPositionAU, distanceKmBetween, worldPositionToAU } from "../math/transfer";
 import type {
 	BodyEntry,
 	CommandCondition,
@@ -26,8 +27,18 @@ import {
 	hasStockpile,
 } from "./colonies";
 import { isAtColony, learnFromMalfunction } from "./commander";
-import { findBody, findShip } from "./entities";
+import {
+	clearShipCrisis,
+	crisisDelaysScan,
+	getPendingCrisis,
+	RADIATION_MORALE_HIT,
+	tickFlareCrisis,
+	tickPendingCrisis,
+	triggerCrisis,
+} from "./crises";
+import { findBody, findShip, resolveEntity } from "./entities";
 import { removeFleetShip } from "./fleets";
+import { orbitalInvestigationTarget, scanWork } from "./frontier";
 import { clearIntent, getClaimedTargets, onIntentChange } from "./intents";
 import { addCoalescedNotification, addNotification } from "./notifications";
 import { recordShipLossPersonnel } from "./personnel";
@@ -40,14 +51,16 @@ import {
 	resolveCommander,
 	resolveCrewDeploymentLimit,
 	resolveOperationalProfile,
+	resolveShipArmor,
 	resolveShipPhysics,
 	resolveShipSensorLevel,
 	shipUsesCrewMorale,
 } from "./ship-utils";
-import { getSiteProfileAt } from "./site-profiles";
+import { getSiteProfileAt, getSystemSeed } from "./site-profiles";
 import { state } from "./state";
 import { estimateShipLeg } from "./transfers";
 import { seededRandom } from "./utils";
+import { createShipWreck, handleWreckPickup } from "./wrecks";
 
 export function checkCondition(condition: CommandCondition, ship: ShipEntry): boolean {
 	switch (condition.type) {
@@ -71,6 +84,8 @@ export function commandToResult(
 	switch (command) {
 		case "survey-nearest":
 			return { action: "survey" };
+		case "investigate":
+			return { action: "investigate", target };
 		case "transfer-to":
 			return { action: "transfer", target };
 		case "refuel":
@@ -95,7 +110,11 @@ export function commandToResult(
 }
 
 export function isExecutableOrder(ship: ShipEntry, entry: CommandEntry): boolean {
-	return entry.enabled && (entry.command !== "shore-leave" || shipUsesCrewMorale(ship));
+	return (
+		entry.enabled &&
+		(entry.command !== "shore-leave" || shipUsesCrewMorale(ship)) &&
+		(entry.command !== "investigate" || !!orbitalInvestigationTarget(ship, entry.target))
+	);
 }
 
 export function evaluateCommandTree(
@@ -231,8 +250,7 @@ const _cachedRates: SimRates = {
 function computeSimRates(ship: ShipEntry): SimRates {
 	const dqRepair = getServiceQualityForShip(ship);
 	const dqRefuel = getRefuelQualityForShip(ship);
-	const armorHp =
-		ship.designStats?.armorHp ?? state.shipDesigns.get(ship.designId ?? "")?.armorHp ?? 0;
+	const armorHp = resolveShipArmor(ship);
 	const moraleSite =
 		ship.shipState === "orbiting" &&
 		getSiteProfileAt(ship.stationTarget ?? ship.hostPlanetName, armorHp >= 30);
@@ -301,10 +319,10 @@ function tickCrewDeployment(ship: ShipEntry, simDt: number, simTime: number): vo
 		(ship.crew.leadershipDaysSaved ?? 0) + Math.min(simDt, daysSinceLeave) * leadership;
 	ship.crew.leadershipDaysSaved = savedDays;
 	const endurance = resolveAssignedCaptain(ship)?.traits.includes("Hardened") ? 1.25 : 1;
-	ship.crew.morale = computeMorale(
-		(daysSinceLeave - savedDays) / endurance,
-		ship.crew.deploymentLimit,
-	);
+	const morale = computeMorale((daysSinceLeave - savedDays) / endurance, ship.crew.deploymentLimit);
+	const exposurePenalty =
+		simTime < (ship.crew.radiationMoraleUntilDay ?? 0) ? RADIATION_MORALE_HIT : 0;
+	ship.crew.morale = Math.max(0, morale - exposurePenalty);
 }
 
 function tickActionRecovery(
@@ -443,7 +461,7 @@ function malfunctionGuidance(hull: number): string {
 	return "Monitor hull and maintenance supplies";
 }
 
-function applyMalfunction(ship: ShipEntry, rng: () => number): void {
+function applyMalfunction(ship: ShipEntry, rng: () => number, eventKey: string): void {
 	const exhausted = ship.maintenance.supplies <= 0;
 	const multiplier = resolveOperationalProfile(ship)?.malfDamageMultiplier ?? 1;
 	const armor =
@@ -453,28 +471,46 @@ function applyMalfunction(ship: ShipEntry, rng: () => number): void {
 		ship.maintenance.hullIntegrity,
 		rawDamage - Math.min(rawDamage - 1, armor / 10),
 	);
+	const previousHull = ship.maintenance.hullIntegrity;
 	ship.maintenance.hullIntegrity -= damage;
 	ship.maintenance.supplies = Math.max(0, ship.maintenance.supplies - damage);
 	learnFromMalfunction(ship);
 	const hull = ship.maintenance.hullIntegrity;
 	const cause = exhausted ? "maintenance supply exhaustion" : "equipment failure";
+	const scram =
+		ship.shipState === "transferring" &&
+		previousHull >= 40 &&
+		hull < 40 &&
+		triggerCrisis(ship, "reactor-scram", state.simTime.days, eventKey);
 	addCoalescedNotification(
 		"malfunction",
 		`${ship.data.name}: ${cause}; ${damage.toFixed(1)} hull damage, ${hull.toFixed(1)}% hull. ${malfunctionGuidance(hull)}.`,
 		{
 			shipName: ship.data.name,
 			cause,
-			severity: hull < 25 ? "critical" : "warning",
+			severity: hull < 25 && !scram ? "critical" : "warning",
 		},
 	);
 	if (hull <= 0) recordShipLoss(ship, cause);
 }
 
+function remoteCriticalScan(ship: ShipEntry): boolean {
+	return (
+		ship.shipState === "orbiting" &&
+		ship.maintenance.hullIntegrity < 20 &&
+		(ship.action.type === "survey-nearest" || ship.action.type === "investigate") &&
+		!(state.colonies.get(ship.stationTarget ?? ship.hostPlanetName)?.population ?? 0)
+	);
+}
+
 function tickMalfunctionCheck(ship: ShipEntry, priorAge: number): void {
-	if (ship.shipState !== "transferring") return;
+	const inTransit = ship.shipState === "transferring";
+	if (!inTransit && !remoteCriticalScan(ship)) return;
 
 	const profile = resolveOperationalProfile(ship);
-	const risk = (profile?.malfunctionMultiplier ?? 1) * (profile?.transitMalfunctionMultiplier ?? 1);
+	const risk =
+		(profile?.malfunctionMultiplier ?? 1) *
+		(inTransit ? (profile?.transitMalfunctionMultiplier ?? 1) : 2);
 	const checkIndex = Math.floor(ship.maintenance.age / MALFUNCTION_INTERVAL);
 	const prevCheckIndex = Math.floor(priorAge / MALFUNCTION_INTERVAL);
 	const commander = resolveCommander(ship);
@@ -486,14 +522,19 @@ function tickMalfunctionCheck(ship: ShipEntry, priorAge: number): void {
 		const intervalAge = currentCheck * MALFUNCTION_INTERVAL;
 		const rng = seededRandom((nameHash ^ Math.floor(intervalAge)) >>> 0);
 		const failChance = bathtubFailRate(
-			ship.maintenance.age,
+			intervalAge,
 			ship.maintenance.hullIntegrity,
 			shipUsesCrewMorale(ship) ? ship.crew.morale : 50,
 			commander.experience,
 			commander.skills.engineering,
 			risk,
 		);
-		if (rng() < failChance) applyMalfunction(ship, rng);
+		if (rng() < (inTransit ? failChance : Math.min(0.25, failChance)))
+			applyMalfunction(
+				ship,
+				rng,
+				`${Math.round(ship.maintenance.totalAge - ship.maintenance.age)}:${currentCheck}`,
+			);
 	}
 }
 
@@ -526,6 +567,25 @@ function tickNanomatrixRepair(ship: ShipEntry, simDt: number, ceiling: number): 
 	ship.fuelKg -= (heal * fuelPerDay) / rate;
 }
 
+function evacuateShip(ship: ShipEntry, station: string, location: string, inTransit: boolean) {
+	const rescuePort =
+		!inTransit && (state.colonies.get(station)?.population ?? 0) > 0 ? station : null;
+	const wreck =
+		!inTransit && !rescuePort ? createShipWreck(ship, station, state.simTime.days) : undefined;
+	const roster = recordShipLossPersonnel(ship, location, rescuePort, wreck);
+	let rescueBrief = "";
+	if (wreck) {
+		ship.cargoHold = {};
+		ship.offworldOre = undefined;
+		if (!wreck.strandedPersonIds.length) wreck.rescueDeadlineDay = null;
+		else if (wreck.rescueDeadlineDay !== null) {
+			const days = Math.ceil(wreck.rescueDeadlineDay - state.simTime.days);
+			rescueBrief = ` ${wreck.strandedPersonIds.length} stranded; rescue within ${days} days.`;
+		}
+	}
+	return { roster, rescueBrief };
+}
+
 function recordShipLoss(ship: ShipEntry, cause: string): void {
 	if (ship.status) return;
 	const name = ship.data.name;
@@ -534,9 +594,8 @@ function recordShipLoss(ship: ShipEntry, cause: string): void {
 	const location = inTransit
 		? `${ship.transferOrigin ?? station} → ${ship.transferTarget ?? "unknown destination"}`
 		: station;
-	const rescuePort =
-		!inTransit && (state.colonies.get(station)?.population ?? 0) > 0 ? station : null;
-	const roster = recordShipLossPersonnel(ship, location, rescuePort);
+	const { roster, rescueBrief } = evacuateShip(ship, station, location, inTransit);
+	clearShipCrisis(ship);
 	ship.status = inTransit ? "lost" : "derelict";
 	ship.shipState = "orbiting";
 	ship.maintenance.hullIntegrity = 0;
@@ -569,7 +628,7 @@ function recordShipLoss(ship: ShipEntry, cause: string): void {
 	});
 	addNotification(
 		"ship-destroyed",
-		`${name} ${inTransit ? "lost" : "derelict"} at ${location}: ${cause}. Commander: ${roster.captainName ?? "Acting crew"}.`,
+		`${name} ${inTransit ? "lost" : "derelict"} at ${location}: ${cause}. Commander: ${roster.captainName ?? "Acting crew"}.${rescueBrief}`,
 		{ shipName: name, cause, severity: "critical" },
 	);
 }
@@ -581,21 +640,59 @@ function shipTickDays(ship: ShipEntry, simDt: number, simTime: number): number {
 		const end = ship.transferStartTime + ship.transferTimeDays;
 		return Math.max(0, Math.min(simDt, end - tickStart));
 	}
-	if (ship.action.type === "survey-nearest" && ship.action.duration > 0) {
-		const end = ship.action.startTime + ship.action.duration;
-		return Math.max(0, Math.min(simDt, end - tickStart));
+	if (
+		(ship.action.type === "survey-nearest" || ship.action.type === "investigate") &&
+		ship.action.duration > 0 &&
+		!crisisDelaysScan(ship)
+	) {
+		return scanWork(ship, simDt, simTime).elapsed;
 	}
 	return simDt;
 }
 
+function tickRadiationDose(ship: ShipEntry, days: number, day: number): void {
+	const inBelt =
+		ship.shipState === "orbiting" &&
+		getSiteProfileAt(ship.stationTarget ?? ship.hostPlanetName)?.radiationBelt;
+	const dose = ship.radiationDoseDays ?? 0;
+	if (!inBelt) {
+		if (dose > 0) ship.radiationDoseDays = Math.max(0, dose - days * 0.25);
+		return;
+	}
+	if (resolveShipArmor(ship) >= HEAVY_SHIELDING_HP) return;
+	const next = dose + days + weatherOverlap(getSystemSeed(), day - days, day, "radiation");
+	ship.radiationDoseDays = next;
+	if (!resolveAssignedCaptain(ship)) {
+		ship.crew.morale = Math.max(0, ship.crew.morale - 0.25 * days);
+		ship.maintenance.hullIntegrity = Math.max(0, ship.maintenance.hullIntegrity - 0.1 * days);
+		return;
+	}
+	if (next >= 20 && !getPendingCrisis(ship)) {
+		const crossing = (ship.radiationCrisisCount ?? 0) + 1;
+		if (triggerCrisis(ship, "radiation-exposure", day, crossing))
+			ship.radiationCrisisCount = crossing;
+	}
+}
+
 export function tickShipSimulation(ship: ShipEntry, simDt: number, simTime: number): void {
 	if (ship.status) return;
+	tickPendingCrisis(ship, simTime);
 	if (ship.maintenance.hullIntegrity <= 0) {
 		recordShipLoss(ship, "hull failure");
 		return;
 	}
-	simDt = shipTickDays(ship, simDt, simTime);
-	if (simDt <= 0) return;
+	handleWreckPickup(ship, simTime);
+	const elapsed = shipTickDays(ship, simDt, simTime);
+	const exposureDays = ship.shipState === "orbiting" ? simDt : elapsed;
+	if (exposureDays > 0) tickRadiationDose(ship, exposureDays, simTime);
+	if (elapsed > 0) advanceShipSystems(ship, elapsed, simTime);
+	if (!ship.status && exposureDays > 0) {
+		const from = simTime - simDt;
+		tickFlareCrisis(ship, from, from + exposureDays, simTime);
+	}
+}
+
+function advanceShipSystems(ship: ShipEntry, simDt: number, simTime: number): void {
 	if (
 		ship.shipState === "transferring" &&
 		(ship.transferAccelG ?? 0) > resolveShipPhysics(ship).accelG
@@ -618,7 +715,7 @@ export function tickShipSimulation(ship: ShipEntry, simDt: number, simTime: numb
 	tickMaintenanceAge(ship, simDt, atColony);
 	tickFuelConsumption(ship, simDt, atColony);
 	tickMalfunctionCheck(ship, priorAge);
-	if (ship.maintenance.hullIntegrity > 0) tickRoutineMaintenance(ship, simDt);
+	if (!ship.status) tickRoutineMaintenance(ship, simDt);
 }
 
 // --- Fleet refueling ---
@@ -779,47 +876,45 @@ export function invalidateRefuelTargetCache(): void {
 	_refuelTargetCache.clear();
 }
 
-export function collectBodyCandidates(
-	sx: number,
-	sz: number,
+function canSurvey(
+	name: string,
+	surveyLevel: number,
 	claimed: Set<string>,
-	maxSurveyLevel: number,
-): SurveyCandidate[] {
+	maxLevel: number,
+): boolean {
+	return surveyLevel < maxLevel && !claimed.has(name);
+}
+
+export function collectSurveyCandidates(ship: ShipEntry): SurveyCandidate[] {
+	const claimed = getClaimedTargets(ship.data.name);
+	const maxLevel = resolveShipSensorLevel(ship);
 	const out: SurveyCandidate[] = [];
 	for (const body of state.bodyMeshes) {
-		if (isShipEntry(body)) continue;
-		if (!isSurveyable(body)) continue;
-		if (body.survey.surveyLevel >= maxSurveyLevel) continue;
-		if (claimed.has(body.data.name)) continue;
-		const bx = body.mesh.position.x;
-		const bz = body.mesh.position.z;
-		const dx = bx - sx;
-		const dz = bz - sz;
-		out.push({ name: body.data.name, distSq: dx * dx + dz * dz, x: bx, z: bz });
+		if (isShipEntry(body) || !isSurveyable(body)) continue;
+		if (canSurvey(body.data.name, body.survey.surveyLevel, claimed, maxLevel)) {
+			out.push({ name: body.data.name, position: canonicalPositionAU(body) });
+		}
+	}
+	for (const { asteroids, positions } of state.asteroidBelts) {
+		for (const asteroid of asteroids) {
+			const { designation, survey, au } = asteroid;
+			if (!canSurvey(designation, survey.surveyLevel, claimed, maxLevel)) continue;
+			const idx = (asteroid.beltIndex ?? 0) * 3;
+			const position = worldPositionToAU(
+				{ x: positions[idx], y: positions[idx + 1], z: positions[idx + 2] },
+				au,
+			);
+			out.push({ name: designation, position });
+		}
 	}
 	return out;
 }
 
-export function collectAsteroidCandidates(
-	sx: number,
-	sz: number,
-	claimed: Set<string>,
-	maxSurveyLevel: number,
-): SurveyCandidate[] {
-	const out: SurveyCandidate[] = [];
-	for (const beltEntry of state.asteroidBelts) {
-		for (const asteroid of beltEntry.asteroids) {
-			if (asteroid.survey.surveyLevel >= maxSurveyLevel) continue;
-			if (claimed.has(asteroid.designation)) continue;
-			const idx = asteroid.beltIndex ?? 0;
-			const bx = beltEntry.positions[idx * 3];
-			const bz = beltEntry.positions[idx * 3 + 2];
-			const dx = bx - sx;
-			const dz = bz - sz;
-			out.push({ name: asteroid.designation, distSq: dx * dx + dz * dz, x: bx, z: bz });
-		}
-	}
-	return out;
+export function surveyOriginAU(ship: ShipEntry) {
+	const [host] = resolveEntity(ship.stationTarget ?? ship.hostPlanetName);
+	return host?.bodyEntry
+		? canonicalPositionAU(host.bodyEntry)
+		: worldPositionToAU(host?.position ?? ship.mesh.position, host?.distance);
 }
 
 export function selectNextSurveyTarget(ship: ShipEntry): Result<string> {
@@ -828,18 +923,15 @@ export function selectNextSurveyTarget(ship: ShipEntry): Result<string> {
 	const cacheKey = `${shipName}:${maxLevel}`;
 	if (_surveyTargetCache.has(cacheKey)) return _surveyTargetCache.get(cacheKey) as Result<string>;
 
-	const sx = ship.mesh.position.x;
-	const sz = ship.mesh.position.z;
-	const claimed = getClaimedTargets(shipName);
-	const candidates = [
-		...collectBodyCandidates(sx, sz, claimed, maxLevel),
-		...collectAsteroidCandidates(sx, sz, claimed, maxLevel),
-	];
+	const origin = surveyOriginAU(ship);
+	const candidates = collectSurveyCandidates(ship);
+	const distance = ({ position }: SurveyCandidate) =>
+		(position.x - origin.x) ** 2 + (position.y - origin.y) ** 2 + (position.z - origin.z) ** 2;
 
 	const result =
 		candidates.length === 0
 			? err<string>()
-			: ok(candidates.sort((a, b) => a.distSq - b.distSq)[0].name);
+			: ok(candidates.sort((a, b) => distance(a) - distance(b))[0].name);
 	_surveyTargetCache.set(cacheKey, result);
 	return result;
 }
@@ -884,6 +976,12 @@ export function setCommandThreshold(ship: ShipEntry, index: number, value: numbe
 
 export function addCommand(ship: ShipEntry, entry: CommandEntry): void {
 	ship.commandTree.entries.push(entry);
+}
+
+export function orderInvestigation(ship: ShipEntry, bodyName: string): boolean {
+	if (!orbitalInvestigationTarget(ship, bodyName)) return false;
+	setImmediateCommand(ship, "investigate", bodyName);
+	return true;
 }
 
 export function setImmediateCommand(ship: ShipEntry, command: CommandType, target?: string): void {

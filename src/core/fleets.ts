@@ -19,6 +19,7 @@ import {
 	resolveFleetCaptain,
 	resolveShipSensorLevel,
 } from "./ship-utils";
+import { getDepartureWeatherHold } from "./site-profiles";
 import { state } from "./state";
 import {
 	estimateShipLeg,
@@ -237,6 +238,8 @@ function planJourney(
 	if (!target) return { reason: "Target is unavailable" };
 	if ((ship.stationTarget ?? ship.hostPlanetName) === step.target)
 		return { etaDays: estimateSurveyDays(ship, step, surveyLevel) };
+	const hold = getDepartureWeatherHold(ship, step.target);
+	if (hold) return { reason: hold };
 	const leg = estimateShipLeg(ship, target, undefined, ship.fuelKg, fleetLeg);
 	return leg
 		? { etaDays: leg.transferDays + estimateSurveyDays(ship, step, surveyLevel) }
@@ -353,6 +356,8 @@ function planFanOutJourney(ship: ShipEntry, step: SurveyStep, survey?: FanOutSur
 	const target = resolveTransferBody(survey.target);
 	const rendezvous = resolveTransferBody(step.target);
 	if (!target || !rendezvous) return { reason: "Survey target or rendezvous is unavailable" };
+	const hold = getDepartureWeatherHold(ship, survey.target);
+	if (hold) return { reason: hold };
 	const scan = { ...step, type: "survey", target: survey.target } as const;
 	const surveyDays = estimateSurveyDays(ship, scan, survey.level);
 	const use = getStationFuelUse(ship, surveyDays, canGrantShoreLeave(survey.target), true);

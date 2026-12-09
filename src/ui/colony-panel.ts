@@ -27,6 +27,14 @@ import {
 	toggleConstructionProjectPaused,
 } from "../core/colonies";
 import { computeColonySupplies } from "../core/colony-economy";
+import {
+	createShipDesign,
+	deleteShipDesign,
+	getPresetDraft,
+	previewShipDesign,
+} from "../core/designs";
+import { findBody, findShip, listShips } from "../core/entities";
+import { isScientistFieldAssigned } from "../core/frontier";
 import { getGovernorBonuses, previewGovernorDecision } from "../core/governor";
 import { addNotification } from "../core/notifications";
 import {
@@ -60,10 +68,12 @@ import {
 	SITE_USES,
 } from "../core/site-profiles";
 import { state } from "../core/state";
+import { OPENING_PRESETS } from "../data/design-presets";
 import { getMinableResources } from "../data/resources";
 import { formatMass } from "../math/ship-design-calc";
 import type {
 	AcademyTrack,
+	BodyEntry,
 	ColonyConstructionProject,
 	ColonyInstallationId,
 	ColonyProductionProject,
@@ -73,6 +83,8 @@ import type {
 	PlanetEntry,
 	ShipDesign,
 } from "../types";
+
+import { renderCharter, renderFrontierCard } from "./frontier-panel";
 
 function getSection(): HTMLElement | null {
 	return document.getElementById("info-colony-section");
@@ -457,6 +469,9 @@ function describeAcademyEnvironment(harsh: ReturnType<typeof getAcademyTraining>
 let lastInstitutionRefresh = 0;
 
 export function refreshColonyInstitutions(colony: ColonyState, force = false): void {
+	renderFrontierCard(document.getElementById("colony-frontier-card"), colony.bodyName);
+	if (colony.bodyName === state.homeworldBodyName)
+		renderCharter(document.getElementById("colony-charter"));
 	const now = performance.now();
 	if (!force && now - lastInstitutionRefresh < 250) return;
 	lastInstitutionRefresh = now;
@@ -486,8 +501,10 @@ export function refreshColonyInstitutions(colony: ColonyState, force = false): v
 			summary(
 				"Scientists",
 				roster.scientists.length,
-				roster.scientists.filter((person) => person.activeProjectTechId || person.assignedLabs > 0)
-					.length,
+				roster.scientists.filter(
+					(person) =>
+						person.activeProjectTechId || person.assignedLabs > 0 || isScientistFieldAssigned(person.id),
+				).length,
 			),
 			summary(
 				"Officers",
@@ -926,6 +943,7 @@ function renderShipyardQueue(colony: ColonyState): string {
 }
 
 function refreshShipyardReadout(colony: ColonyState): void {
+	refreshOpeningCard(colony);
 	const yard = document.getElementById("colony-shipyard");
 	if (!yard) return;
 	const capacity = document.getElementById("colony-ship-capacity");
@@ -940,6 +958,117 @@ function refreshShipyardReadout(colony: ColonyState): void {
 	const cost = document.getElementById("colony-ship-cost");
 	if (queue) updateMarkup(queue, renderShipyardQueue(colony));
 	if (cost) updateMarkup(cost, design ? renderYardPreview(colony, design) : "");
+}
+
+function canLaunchProgram(colony: ColonyState): boolean {
+	return (
+		colony.bodyName === state.homeworldBodyName &&
+		colony.installations.shipyard > 0 &&
+		colony.shipbuildProjects.length === 0 &&
+		!findShip()[1]
+	);
+}
+
+function openingPreset(designId: string | null) {
+	const presetId = designId && state.shipDesigns.get(designId)?.presetId;
+	return OPENING_PRESETS.find(({ id }) => id === presetId);
+}
+
+function openingHandoff(colony: ColonyState): string {
+	const queued = colony.shipbuildProjects.find(({ designId }) => openingPreset(designId));
+	const ship = listShips().find((entry) => !entry.status && openingPreset(entry.designId));
+	const preset = openingPreset(queued?.designId ?? ship?.designId ?? null);
+	if (!preset) return "";
+	const label = preset.id === "local-hopper" ? "Hopper" : "Surveyor";
+	const days = queued ? previewQueuedShipbuild(colony, queued).finishDays : null;
+	const lead = state.frontier.anomalies?.find(({ id }) => id === "sealed-lava-tube");
+	return `<section class="colony-opening-card" aria-label="Program handoff">
+		<div class="colony-subheader">${
+			queued
+				? `${label} queued${days != null && Number.isFinite(days) ? ` (~${Math.ceil(days)}d)` : ""} · Press Play to advance`
+				: `${label} commissioned`
+		}</div>
+		<button type="button" class="colony-btn" data-opening-target="${escapeHtml(ship?.data.name ?? "")}"
+			${!ship ? 'disabled title="Available after commissioning"' : ""}>Select ship</button>
+		${lead ? `<button type="button" class="colony-btn" data-opening-target="${escapeHtml(lead.bodyName)}">Inspect local signature</button>` : ""}
+	</section>`;
+}
+
+function renderOpeningCard(colony: ColonyState): string {
+	if (colony.bodyName !== state.homeworldBodyName || state.isSandboxDemo) return "";
+	if (!canLaunchProgram(colony)) return openingHandoff(colony);
+	return `<section class="colony-opening-card" aria-label="Launch Your Program">
+		<div class="colony-subheader">Launch Your Program</div>
+		<div class="colony-opening-choices">${OPENING_PRESETS.map(({ id, label }) => {
+			const draft = getPresetDraft(id);
+			const { stats, engine } = previewShipDesign(draft);
+			const yard =
+				stats && engine ? previewShipbuild(colony, { ...stats, engineDesign: engine }) : null;
+			const days = yard?.finishDays;
+			const eta = days != null && Number.isFinite(days) ? ` (~${Math.ceil(days)}d)` : "";
+			const reach =
+				id === "local-hopper"
+					? "Luna/inner moons · 10 t cargo"
+					: "Mars, Belt &amp; outer moons · 180 d endurance";
+			return `<button type="button" class="colony-opening-choice" data-opening-preset="${id}">
+				<strong>Build ${label}${eta}</strong><span>${reach}</span>
+			</button>`;
+		}).join("")}</div>
+	</section>`;
+}
+
+const openingMarkup = new WeakMap<HTMLElement, string>();
+
+export function clearOpeningCard(): void {
+	const container = document.getElementById("colony-opening");
+	if (!container) return;
+	container.replaceChildren();
+	container.onclick = null;
+	openingMarkup.delete(container);
+}
+
+function refreshOpeningCard(colony: ColonyState): void {
+	const container = document.getElementById("colony-opening");
+	if (!container) return;
+	const markup =
+		canLaunchProgram(colony) && container.querySelector("[data-opening-preset]")
+			? (openingMarkup.get(container) ?? "")
+			: renderOpeningCard(colony);
+	if (openingMarkup.get(container) === markup) return;
+	openingMarkup.set(container, markup);
+	container.innerHTML = markup;
+}
+
+function bindOpeningCard(bodyName: string, select?: (body: BodyEntry) => void): void {
+	const container = document.getElementById("colony-opening");
+	if (!container) return;
+	container.onclick = (event) => {
+		if (!(event.target instanceof Element)) return;
+		const button = event.target.closest<HTMLButtonElement>("button");
+		const target = button?.dataset.openingTarget;
+		if (target) {
+			const [body] = findBody(target);
+			if (body) select?.(body);
+			return;
+		}
+		const preset = OPENING_PRESETS.find(({ id }) => id === button?.dataset.openingPreset);
+		const colony = state.colonies.get(bodyName);
+		if (preset && colony && canLaunchProgram(colony)) queueOpeningDesign(colony, preset.id);
+	};
+}
+
+function queueOpeningDesign(colony: ColonyState, id: string): void {
+	const draft = getPresetDraft(id);
+	const design = createShipDesign(draft);
+	if (design.ok) {
+		if (addShipbuildProject(colony, design.value.id, generateShipName(draft.name))) {
+			refreshColonyShipyard(colony.bodyName, false);
+			return;
+		}
+		deleteShipDesign(design.value.id);
+		if (draft.engineSpec) state.engineDesigns.delete(design.value.engineDesignId);
+	}
+	addNotification("info", "This opening design could not be queued at the homeworld.");
 }
 
 function renderShipyard(colony: ColonyState): string {
@@ -1104,6 +1233,7 @@ export function refreshColonyShipyard(bodyName: string, preserveName = true): vo
 	const selected = document.querySelector<HTMLSelectElement>("#colony-ship-design")?.value;
 	const name = document.querySelector<HTMLInputElement>("#colony-ship-name")?.value;
 	yard.innerHTML = renderShipyard(colony);
+	refreshOpeningCard(colony);
 	const designEl = document.querySelector<HTMLSelectElement>("#colony-ship-design");
 	const nameEl = document.querySelector<HTMLInputElement>("#colony-ship-name");
 	const costDiv = document.getElementById("colony-ship-cost");
@@ -1152,11 +1282,12 @@ function bindBestSites(): void {
 	details.ontoggle = refreshBestSites;
 }
 
-export function renderColonyPanel(entry: PlanetEntry): void {
+export function renderColonyPanel(entry: PlanetEntry, select?: (body: BodyEntry) => void): void {
 	const section = getSection();
 	const [colony, found] = getColony(entry.data.name);
 	if (!section) return;
 	if (!found) {
+		clearOpeningCard();
 		section.classList.add("hidden");
 		section.innerHTML = "";
 		return;
@@ -1165,6 +1296,8 @@ export function renderColonyPanel(entry: PlanetEntry): void {
 	section.dataset.staffed = String(colony.population > 0);
 	section.classList.remove("hidden");
 	section.innerHTML = `
+		<div id="colony-frontier-card" class="colony-stockpile hidden"></div>
+		${colony.bodyName === state.homeworldBodyName ? '<details id="colony-charter" class="colony-stockpile"></details>' : ""}
 		${renderOverview(entry)}
 		${renderBestSites()}
 		${renderMassDriver()}
@@ -1173,6 +1306,7 @@ export function renderColonyPanel(entry: PlanetEntry): void {
 		${renderProduction(colony)}
 		<div id="colony-shipyard">${renderShipyard(colony)}</div>
 	`;
+	bindOpeningCard(colony.bodyName, select);
 	bindBestSites();
 	attachIndustryEvents(colony.bodyName);
 	bindShipyard(colony.bodyName);

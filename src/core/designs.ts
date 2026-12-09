@@ -7,7 +7,7 @@ import {
 	getUnlockedEngineTiers,
 	type HullMaterialId,
 } from "../data/components";
-import { DESIGN_PRESETS } from "../data/design-presets";
+import { DESIGN_PRESETS, type MissionPreset } from "../data/design-presets";
 import { crewDeploymentDays } from "../data/research";
 import { EARTH_QUANTITIES, getResourceDef } from "../data/resources";
 import {
@@ -31,7 +31,9 @@ import {
 import { AU_TO_KM, planRoundTrip, planTransferLeg } from "../math/ship-physics";
 import { distanceKmBetween, oppositionDistanceKm } from "../math/transfer";
 import { isShipEntry } from "../types";
+import { getSurveySpeedMultiplier } from "./colonies";
 import { findBody, isRouteBody } from "./entities";
+import { EARTH_MASS_KG, getBaseSurveyDays } from "./ship-utils";
 import { state } from "./state";
 
 type DesignResult<T> = { ok: true; value: T } | { ok: false; issues: DesignIssue[] };
@@ -40,6 +42,7 @@ export interface ShipDesignDraft {
 	hullMaterial?: HullMaterialId;
 	name: string;
 	role?: DesignRole;
+	presetId?: string;
 	engineDesignId: string;
 	engineSpec?: EngineSpec;
 	engineCount: number;
@@ -118,6 +121,7 @@ function previewRoute(
 	return {
 		current: planDesignRoute(distanceKmBetween(origin, destination), ship),
 		opposition: planDesignRoute(oppositionDistanceKm(origin, destination), ship),
+		destinationMassKg: "mass" in destination.data ? destination.data.mass : EARTH_MASS_KG,
 	};
 }
 
@@ -166,7 +170,7 @@ function domesticCandidates(
 	if (usesMissingMinerals(getHullMaterial(draft.hullMaterial).materials, missing)) {
 		fixes.push({ field: "hullMaterial", value: "steel" });
 	}
-	const choices = getUnlockedComponents(state.researchedTechs).filter(
+	const choices = getUnlockedComponents(state.researchedTechs, state.frontier.findUnlocks).filter(
 		(part) => !usesMissingMinerals(part.materials, FRONTIER_MINERALS),
 	);
 	for (const slot of draft.components) {
@@ -227,7 +231,7 @@ function previewMineralBottleneck(
 					? applyComponentFix(draft.components, candidate)
 					: draft.components,
 		};
-		const result = evaluateDesign(next, state.researchedTechs, stock);
+		const result = evaluateDesign(next, state.researchedTechs, stock, state.frontier.findUnlocks);
 		return (
 			result.stats &&
 			!result.issues.some((issue) => issue.severity === "block") &&
@@ -238,6 +242,44 @@ function previewMineralBottleneck(
 	return { minerals: missing.map((id) => getResourceDef(id)?.name ?? id), fix };
 }
 
+function exceedsDeployment(
+	route: NonNullable<ReturnType<typeof previewRoute>>,
+	stats: DesignStats,
+	deploymentDays: number,
+): boolean {
+	const { outbound, returnLeg } = route.opposition;
+	if (!outbound || !returnLeg) return false; // Fuel feasibility is reported by roundTrip.
+	const profile = stats.operationalProfile;
+	const surveyDays =
+		profile.surveyLevel > 0
+			? Math.ceil(
+					(getBaseSurveyDays(route.destinationMassKg) *
+						state.surveyMultiplier *
+						getSurveySpeedMultiplier()) /
+						profile.sensorSpeedBonus,
+				)
+			: 0;
+	return outbound.transferDays + returnLeg.transferDays + surveyDays > deploymentDays;
+}
+
+function getMissionWarnings(
+	preset: MissionPreset,
+	stats: DesignStats,
+	routeCheck: ReturnType<typeof previewRoute>,
+	deploymentDays: number,
+): string[] {
+	return preset.goals.flatMap((goal) => {
+		switch (goal.metric) {
+			case "roundTrip":
+				return routeCheck && !routeCheck.opposition.returnLeg ? [goal.warning] : [];
+			case "endurance":
+				return routeCheck && exceedsDeployment(routeCheck, stats, deploymentDays) ? [goal.warning] : [];
+			default:
+				return stats[goal.metric] < goal.min ? [goal.warning] : [];
+		}
+	});
+}
+
 export function previewShipDesign(
 	draft: ShipDesignDraft,
 	distanceKm = AU_TO_KM,
@@ -245,7 +287,12 @@ export function previewShipDesign(
 	stock?: YardResources,
 ) {
 	const engineDesign = resolveDraftEngine(draft);
-	const { stats, issues } = evaluateDesign({ ...draft, engineDesign }, state.researchedTechs, stock);
+	const { stats, issues } = evaluateDesign(
+		{ ...draft, engineDesign },
+		state.researchedTechs,
+		stock,
+		state.frontier.findUnlocks,
+	);
 	if (!draft.name.trim()) {
 		issues.push({
 			code: "missing-name",
@@ -264,31 +311,23 @@ export function previewShipDesign(
 			? getLegState(stats, engineDesign)
 			: null;
 	const routeCheck = ship && route ? previewRoute(route, ship) : null;
-	const preset = DESIGN_PRESETS.find((p) => p.role === draft.role);
-	const missionWarnings =
-		stats && preset
-			? preset.goals.flatMap((goal) => {
-					const unmet =
-						goal.metric === "roundTrip"
-							? !!routeCheck && !routeCheck.opposition.returnLeg
-							: stats[goal.metric] < goal.min;
-					return unmet ? [goal.warning] : [];
-				})
-			: [];
+	const preset = DESIGN_PRESETS.find((p) => p.id === (draft.presetId ?? draft.role));
+	const deploymentDays = stats
+		? crewDeploymentDays(
+				stats.crewRequired,
+				stats.operationalProfile.deploymentDays,
+				state.researchedTechs,
+			)
+		: 0;
 	return {
 		stats,
 		issues,
 		engine,
 		leg: ship && !route ? planTransferLeg(distanceKm, ship, state.fuelBurnMultiplier) : null,
 		routeCheck,
-		missionWarnings,
-		deploymentDays: stats
-			? crewDeploymentDays(
-					stats.crewRequired,
-					stats.operationalProfile.deploymentDays,
-					state.researchedTechs,
-				)
-			: 0,
+		missionWarnings:
+			stats && preset ? getMissionWarnings(preset, stats, routeCheck, deploymentDays) : [],
+		deploymentDays,
 		mineralBottleneck:
 			stock && stats && engine ? previewMineralBottleneck(draft, stats, engine, stock) : null,
 	};
@@ -320,6 +359,7 @@ function commitShipDesign(draft: ShipDesignDraft, parent?: ShipDesign): DesignRe
 		parentId: parent?.id ?? null,
 		name: draft.name.trim(),
 		role: draft.role ?? parent?.role ?? "custom",
+		presetId: draft.presetId ?? parent?.presetId,
 		engineDesignId: savedEngine.value.id,
 		engineCount: draft.engineCount,
 		components: Object.freeze(draft.components.map((slot) => Object.freeze({ ...slot }))),
@@ -339,38 +379,50 @@ function componentCapability(def: ComponentDef): number {
 	);
 }
 
-export function getPresetDraft(role: DesignRole): ShipDesignDraft {
-	const preset = DESIGN_PRESETS.find((p) => p.role === role) ?? DESIGN_PRESETS[0];
-	const { priority, powerPct, sizeHS } = preset.drive;
-	const tier = getUnlockedEngineTiers(state.researchedTechs).sort((a, b) => {
+function selectPresetTier({ tierId, priority }: MissionPreset["drive"]) {
+	if (tierId) return findEngineTier(tierId);
+	return getUnlockedEngineTiers(state.researchedTechs).sort((a, b) => {
 		const thrustOrder = b.baseAccelG * b.baseMassPerHS - a.baseAccelG * a.baseMassPerHS;
 		return priority === "thrust" ? thrustOrder : b.baseIspS - a.baseIspS || thrustOrder;
 	})[0];
-	const engineSpec = { tierId: tier.id, powerPct, sizeHS };
-	const engine = {
-		...engineSpec,
-		id: "",
-		name: tier.name,
-		...computeEngineStats(tier, powerPct, sizeHS),
-	};
-	const unlocked = getUnlockedComponents(state.researchedTechs);
-	const components = preset.systems.flatMap(({ category, count }) => {
+}
+
+function selectPresetSystems(preset: MissionPreset): ShipDesignComponent[] {
+	const unlocked = getUnlockedComponents(state.researchedTechs, state.frontier.findUnlocks);
+	return preset.systems.flatMap((slot) => {
+		if ("componentId" in slot) return [slot];
 		const best = unlocked
-			.filter((def) => def.category === category)
+			.filter((def) => def.category === slot.category)
 			.sort((a, b) => componentCapability(b) - componentCapability(a))[0];
-		return best ? [{ componentId: best.id, count }] : [];
+		return best ? [{ componentId: best.id, count: slot.count }] : [];
 	});
-	const reactor = bestUnlockedReactor(state.researchedTechs);
-	const required = computeShipStats(engine, 1, components).requiredPowerMW;
-	if (reactor?.powerMW) {
-		components.push({
-			componentId: reactor.id,
-			count: Math.ceil(required / (0.9 * reactor.powerMW)),
-		});
+}
+
+export function getPresetDraft(id: string): ShipDesignDraft {
+	const preset = DESIGN_PRESETS.find((p) => p.id === id) ?? DESIGN_PRESETS[0];
+	const { powerPct, sizeHS } = preset.drive;
+	const tier = selectPresetTier(preset.drive) ?? getUnlockedEngineTiers(state.researchedTechs)[0];
+	const engineSpec = { tierId: tier.id, powerPct, sizeHS };
+	const components = selectPresetSystems(preset);
+	if (!components.some((slot) => findComponent(slot.componentId)?.category === "reactor")) {
+		const reactor = bestUnlockedReactor(state.researchedTechs);
+		const engine = {
+			...engineSpec,
+			id: "",
+			name: tier.name,
+			...computeEngineStats(tier, powerPct, sizeHS),
+		};
+		const required = computeShipStats(engine, 1, components).requiredPowerMW;
+		if (reactor?.powerMW)
+			components.push({
+				componentId: reactor.id,
+				count: Math.ceil(required / (0.9 * reactor.powerMW)),
+			});
 	}
 	return {
 		name: preset.label,
 		role: preset.role,
+		presetId: preset.id,
 		engineDesignId: "",
 		engineSpec,
 		engineCount: 1,

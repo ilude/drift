@@ -450,6 +450,7 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 		fuelCapacityKg: resolved.fuelCapacityKg,
 		// Ship state
 		shipState: "orbiting" as const,
+		radiationDoseDays: 0,
 		burnMode: "cruise",
 		hostPlanetName: homePlanetData.name,
 		orbitA: homePlanetData.distance,
@@ -568,7 +569,14 @@ export function createShip(config: ShipConfig): ShipEntry | undefined {
 export function commissionCompletedShipbuilds(): ShipEntry[] {
 	const ships: ShipEntry[] = [];
 	for (const build of drainCompletedShipbuilds()) {
-		const role = state.shipDesigns.get(build.designId)?.role ?? "custom";
+		const design = state.shipDesigns.get(build.designId);
+		const role = design?.role ?? "custom";
+		const guidance =
+			design?.presetId === "local-hopper"
+				? "Select a suitable local moon and use Deploy Outpost to establish your first colony."
+				: design?.presetId === "system-surveyor"
+					? "Follow contacts in the system and investigate revealed anomalies."
+					: ROLE_LAUNCH_GUIDANCE[role];
 		const ship = createShip({
 			name: build.name,
 			hostPlanetName: build.bodyName,
@@ -585,7 +593,7 @@ export function commissionCompletedShipbuilds(): ShipEntry[] {
 		ships.push(ship);
 		addNotification(
 			"ship-built",
-			`${ship.data.name} completed at ${ship.hostPlanetName}. ${ROLE_LAUNCH_GUIDANCE[role]}`,
+			`${ship.data.name} completed at ${ship.hostPlanetName}. ${guidance}`,
 			{
 				shipName: ship.data.name,
 			},
@@ -620,9 +628,9 @@ export function setOnTransferComplete(
 }
 
 /** State-only transfer completion for background simulation. Does not update mesh position. */
-export function completeTransferState(entry: ShipEntry): void {
+export function completeTransferState(entry: ShipEntry): boolean {
 	const targetBodyName = completeTransferSim(entry);
-	if (!targetBodyName) return;
+	if (!targetBodyName) return false;
 
 	entry.trail.count = 0;
 	entry.trail.head = 0;
@@ -630,6 +638,7 @@ export function completeTransferState(entry: ShipEntry): void {
 	entry.trail.line.geometry.setDrawRange(0, 0);
 
 	onTransferCompleteHook?.(entry, targetBodyName);
+	return true;
 }
 
 export function completeTransfer(entry: ShipEntry, entryAngle = 0): void {
@@ -641,7 +650,7 @@ export function completeTransfer(entry: ShipEntry, entryAngle = 0): void {
 	)
 		return;
 	const transferTarget = entry.transferTarget ?? "";
-	completeTransferState(entry);
+	if (!completeTransferState(entry)) return;
 	entry.angle = entryAngle;
 
 	// Snap mesh to current visual position of target

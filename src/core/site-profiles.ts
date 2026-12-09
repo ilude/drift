@@ -1,17 +1,20 @@
 import { hasEmpireEffect } from "../data/research";
 import { getResourceDef } from "../data/resources";
+import { getWeather, isInFlareZone, LIGHT_SHIELDING_HP, weatherWindows } from "../math/hazards";
 import { computeSiteProfile, getHarshTraining, isSolidSite } from "../math/site";
 import {
 	type AdministratorState,
 	type ColonyState,
 	isPlanetEntry,
 	type PlanetEntry,
+	type ShipEntry,
 	type SurveyState,
 } from "../types";
 import { type ColonyEnvironment, getColonyDailySupplyDrain } from "./colony-economy";
-import { findBody, findByMesh, listRouteBodyNames } from "./entities";
+import { findBody, findByMesh, listRouteBodyNames, resolveEntity } from "./entities";
 import { getGovernor, mitigateSiteSurcharge } from "./governor";
-import { state } from "./state";
+import { resolveCommander, resolveShipArmor } from "./ship-utils";
+import { MASTER_SEED, state } from "./state";
 
 type Profile = ReturnType<typeof computeSiteProfile>;
 const profiles = new WeakMap<
@@ -23,7 +26,11 @@ export function getSiteProfile(body: PlanetEntry, hasHeavyShielding = false): Pr
 	const found = body.parentMesh && findByMesh(body.parentMesh);
 	const parent = found && isPlanetEntry(found) ? found : null;
 	const { systemLuminosity: luminosity, researchedTechs: techs } = state;
+	const isHomeworld = body.data.name === state.homeworldBodyName;
+	const sheltered = isSheltered(body.data.name);
 	const key =
+		32 * Number(sheltered) +
+		16 * Number(isHomeworld) +
 		Number(hasHeavyShielding) +
 		2 * Number(techs.has("fusion-power")) +
 		4 * Number(techs.has("genetic-medicine")) +
@@ -31,7 +38,15 @@ export function getSiteProfile(body: PlanetEntry, hasHeavyShielding = false): Pr
 	const cached = profiles.get(body);
 	if (cached && cached.parent === parent && cached.luminosity === luminosity && cached.key === key)
 		return cached.profile;
-	const profile = computeSiteProfile(body.data, parent?.data, luminosity, techs, hasHeavyShielding);
+	const profile = computeSiteProfile(
+		body.data,
+		parent?.data,
+		luminosity,
+		techs,
+		hasHeavyShielding,
+		isHomeworld,
+		sheltered,
+	);
 	profiles.set(body, { parent, luminosity, key, profile });
 	return profile;
 }
@@ -43,8 +58,77 @@ export function getSiteProfileAt(bodyName: string, hasHeavyShielding = false) {
 		: undefined;
 }
 
+export function getSystemSeed(): number {
+	return state.discoveredSystems.get(state.currentSystemKey)?.seed ?? MASTER_SEED;
+}
+
+export function isSheltered(bodyName: string): boolean {
+	return state.frontier.findUnlocks?.includes(`sheltered:${bodyName}`) ?? false;
+}
+
+function stellarDistanceAt(bodyName: string): number {
+	const [entity] = resolveEntity(bodyName);
+	const primary = entity?.bodyEntry?.orbitalParent ?? entity?.bodyEntry;
+	// Warn for an orbit that can enter the flare zone, even when currently near apoapsis.
+	const eccentricity = primary && "e" in primary.data ? primary.data.e : 0;
+	return primary ? primary.data.distance * (1 - eccentricity) : (entity?.distance ?? 0);
+}
+
+export function isSiteInFlareZone(bodyName: string): boolean {
+	return isInFlareZone(stellarDistanceAt(bodyName), state.systemLuminosity);
+}
+
+export function getSiteWeather(bodyName: string, day = state.simTime.days) {
+	const site = getSiteProfileAt(bodyName);
+	return getWeather(
+		getSystemSeed(),
+		day,
+		state.systemLuminosity,
+		state.frontier.findUnlocks?.includes("flare-almanac") ?? false,
+		{
+			distanceAU: stellarDistanceAt(bodyName),
+			radiationBelt: site?.radiationBelt ?? false,
+		},
+	);
+}
+
+export function getDepartureWeatherHold(
+	ship: ShipEntry,
+	bodyName: string | undefined,
+): string | null {
+	if (
+		!bodyName ||
+		bodyName === (ship.stationTarget ?? ship.hostPlanetName) ||
+		resolveCommander(ship).caution < 0.5 ||
+		resolveShipArmor(ship) >= LIGHT_SHIELDING_HP
+	)
+		return null;
+	return getSiteWeather(bodyName).flare?.active
+		? "Holding departure for an active solar flare"
+		: null;
+}
+
+/** Split a work interval at real weather boundaries, independent of frame size. */
+export function* siteWorkIntervals(
+	bodyName: string,
+	from: number,
+	to: number,
+	protectedWork: boolean,
+) {
+	if (to <= from) return;
+	if (!protectedWork && !isSheltered(bodyName) && isSiteInFlareZone(bodyName)) {
+		for (const { start, end } of weatherWindows(getSystemSeed(), from, to, "flare")) {
+			if (start > from) yield { days: start - from, open: true };
+			const until = Math.min(end, to);
+			if (until > Math.max(from, start)) yield { days: until - Math.max(from, start), open: false };
+			from = until;
+		}
+	}
+	if (to > from) yield { days: to - from, open: true };
+}
+
 export function getBaseHabitability(body: PlanetEntry, site = getSiteProfile(body)): number {
-	if (body.data.name === "Earth") return 1;
+	if (body.data.name === state.homeworldBodyName) return 1;
 	if (!isSolidSite(body.data)) return body.data._category === "subNeptune" ? 0.25 : 0;
 	switch (body.data.type) {
 		case "Moon":
@@ -63,7 +147,7 @@ export function getColonyHabitability(
 	colony: ColonyState,
 	site = getSiteProfileAt(colony.bodyName),
 ): number {
-	if (colony.bodyName === "Earth") return 1;
+	if (colony.bodyName === state.homeworldBodyName) return 1;
 	// Keep the stored baseline, including old saves, independent of tech-dependent site effects.
 	const base =
 		site && colony.habitability === 0.7 && site.surfaceGravityG < 0.5 ? 0.65 : colony.habitability;
@@ -82,6 +166,7 @@ export function getColonyEnvironment(
 	governor: AdministratorState | null | undefined = getGovernor(colony, state),
 ): ColonyEnvironment {
 	return {
+		isHomeworld: colony.bodyName === state.homeworldBodyName,
 		habitability: getColonyHabitability(colony, site),
 		supplyUpkeep: mitigateSiteSurcharge(
 			site?.multipliers.supplyUpkeep ?? 1,

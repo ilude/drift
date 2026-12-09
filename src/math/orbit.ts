@@ -12,6 +12,16 @@ export function keplerRadius(a: number, e: number, theta: number): number {
 }
 
 export const DAYS_PER_YEAR: number = 365.25;
+const SOLAR_MASS_KG = 1.98847e30;
+
+/** Local semimajor axis in AU from the physical period and total system mass. */
+export function moonSemimajorAxisAU(periodYears: number, totalMassKg: number): number {
+	return Math.cbrt((periodYears ** 2 * totalMassKg) / SOLAR_MASS_KG);
+}
+
+export function moonPeriodYears(distanceAU: number, totalMassKg: number): number {
+	return keplerPeriod(distanceAU, totalMassKg / SOLAR_MASS_KG);
+}
 
 export function orbitSpeed(period: number): number {
 	return period > 0 ? (Math.PI * 2) / (period * DAYS_PER_YEAR) : 0;

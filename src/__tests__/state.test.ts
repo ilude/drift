@@ -534,7 +534,7 @@ describe("transfer state persistence", () => {
 		});
 	});
 
-	it("saveState and restoreColonyState round-trip colonies and instructor billets in v12", () => {
+	it("saveState and restoreColonyState round-trip colonies and instructor billets in v13", () => {
 		state.colonies = new Map([
 			[
 				"Earth",
@@ -596,7 +596,7 @@ describe("transfer state persistence", () => {
 		saveState();
 		const loaded = loadSavedState();
 		if (!loaded) throw new Error("loadSavedState returned null");
-		expect(loaded.version).toBe(12);
+		expect(loaded.version).toBe(13);
 
 		state.colonies.clear();
 		restoreColonyState(loaded);
@@ -689,14 +689,14 @@ describe("v12 save migration", () => {
 			}),
 		);
 		const saved = loadSavedState();
-		expect(saved?.version).toBe(12);
+		expect(saved?.version).toBe(13);
 		expect(saved?.officers).toBeUndefined();
 		restoreColonyState(saved);
 		const colony = state.colonies.get("Earth");
 		if (!colony) throw new Error("Earth was not restored");
 		expect(colony.installations).toMatchObject({ school: 0, hydroponics: 0 });
 		expect(colony.stockpile.supplies).toBeCloseTo(100_000);
-		expect(computeColonySupplies(colony, 1)).toEqual({
+		expect(computeColonySupplies(colony, 1, { isHomeworld: true })).toEqual({
 			consumption: 1000,
 			production: 0,
 			net: -1000,
@@ -735,7 +735,7 @@ describe("v12 save migration", () => {
 			}),
 		);
 		const saved = loadSavedState();
-		expect(saved?.version).toBe(12);
+		expect(saved?.version).toBe(13);
 		const surveys = new Map(saved?.surveys?.bodies);
 		expect(surveys.get("Luna")?.deposits).toEqual([iron, existing]);
 		for (const [name, resourceId] of seams.slice(1)) {

@@ -2,7 +2,14 @@
 // Procedural Star System Generator
 // ---------------------------------------------------------------------------
 import { rngFloat, rngGaussian, rngInt, rngPick, rngWeighted, seededRandom } from "../core/utils";
-import { categorizePlanet, keplerPeriod } from "../math/orbit";
+import {
+	categorizePlanet,
+	keplerPeriod,
+	moonPeriodYears,
+	moonSemimajorAxisAU,
+} from "../math/orbit";
+import { AU_TO_KM } from "../math/ship-physics";
+import { isSolidSite } from "../math/site";
 import type {
 	AsteroidBeltData,
 	BodyData,
@@ -12,6 +19,8 @@ import type {
 	SpectralType,
 	SystemData,
 } from "../types";
+import { placeAnomalies } from "./anomalies";
+import { assignFrontierSeams } from "./resources";
 
 // --- Local types ---
 
@@ -850,9 +859,152 @@ function generateComets(
 	return comets;
 }
 
+// --- Bootstrap sites ---
+
+const equilibriumTempK = (distanceAU: number, luminosity: number) =>
+	278 * (luminosity / distanceAU ** 2) ** 0.25;
+const byName = (a: { name: string }, b: { name: string }) =>
+	a.name < b.name ? -1 : Number(a.name > b.name);
+
+function localMoon(planet: BodyData): MoonData | undefined {
+	const candidates = planet.moons.map((moon) => ({
+		moon,
+		axisKm: moonSemimajorAxisAU(moon.period, planet.mass + moon.mass) * AU_TO_KM,
+	}));
+	return candidates
+		.filter(
+			({ moon, axisKm }) =>
+				isSolidSite(moon) &&
+				axisKm * (1 - moon.e) > planet.radius + moon.radius &&
+				axisKm * (1 + moon.e) <= 1_000_000,
+		)
+		.sort((a, b) => a.axisKm - b.axisKm || byName(a.moon, b.moon))[0]?.moon;
+}
+
+function solidPlanets(bodies: readonly BodyData[]): BodyData[] {
+	return bodies.filter((body) => body.type === "Planet" && isSolidSite(body));
+}
+
+/** Prefer a temperate planet with a local moon, then the closest to 278 K. */
+export function pickHomeworld(
+	bodies: readonly BodyData[],
+	luminosity: number,
+): BodyData | undefined {
+	const temperateOffset = (temp: number) => Math.max(255 - temp, temp - 288, 0);
+	return solidPlanets(bodies)
+		.map((body) => ({
+			body,
+			temp: equilibriumTempK(body.distance, luminosity),
+			moon: localMoon(body),
+		}))
+		.sort(
+			(a, b) =>
+				temperateOffset(a.temp) - temperateOffset(b.temp) ||
+				Number(!!b.moon) - Number(!!a.moon) ||
+				Math.abs(a.temp - 278) - Math.abs(b.temp - 278) ||
+				byName(a.body, b.body),
+		)[0]?.body;
+}
+
+function addRockyBody(
+	bodies: BodyData[],
+	name: string,
+	type: "Planet" | "Dwarf Planet",
+	distance: number,
+	starMass: number,
+	radius: number,
+): BodyData {
+	const body: BodyData = {
+		name,
+		type,
+		distance,
+		radius,
+		e: 0,
+		period: keplerPeriod(distance, starMass),
+		mass: estimateMass(radius, 4000),
+		color: "#9e9c95",
+		moons: [],
+		_category: "rocky",
+	};
+	bodies.push(body);
+	return body;
+}
+
+function addBootstrapMoon(parent: BodyData, suffix: string): MoonData {
+	const radius = 1700;
+	const mass = estimateMass(radius, 3000);
+	const moon = {
+		name: `${parent.name} ${suffix}`,
+		distance: 0.04, // display scale; the physical orbit follows the period and mass
+		e: 0.02,
+		period: moonPeriodYears(0.00257, parent.mass + mass),
+		radius,
+		mass,
+		color: "#ada9a4",
+	};
+	parent.moons.push(moon);
+	return moon;
+}
+
+function getCryoMoon(bodies: BodyData[], home: BodyData, primary: StarResult): MoonData {
+	const minimumAU = Math.max(home.distance, Math.sqrt(primary.luminosity) * (278 / 130) ** 2);
+	const cold = bodies
+		.filter((body) => body.distance > minimumAU && body.type === "Planet")
+		.sort((a, b) => a.distance - b.distance || byName(a, b));
+	for (const body of cold) {
+		const moon = localMoon(body);
+		if (moon) return moon;
+	}
+	const outer =
+		cold[0] ??
+		addRockyBody(bodies, `${primary.body.name} Outer`, "Planet", minimumAU * 1.1, primary.mass, 2600);
+	return addBootstrapMoon(outer, "Cryomoon");
+}
+
+function bootstrapSites(
+	bodies: BodyData[],
+	primary: StarResult,
+	name: string,
+	asteroidBelts: AsteroidBeltData[],
+	homeworldName?: string,
+) {
+	const temperateAU = Math.sqrt(primary.luminosity);
+	const home =
+		bodies.find((body) => body.type === "Planet" && body.name === homeworldName) ??
+		pickHomeworld(bodies, primary.luminosity) ??
+		addRockyBody(bodies, `${name} Haven`, "Planet", temperateAU, primary.mass, EARTH_RADIUS_KM);
+	const steppingStone = localMoon(home) ?? addBootstrapMoon(home, "Companion");
+	const rocky =
+		solidPlanets(bodies)
+			.filter((body) => body !== home)
+			.sort(
+				(a, b) =>
+					Math.abs(a.distance - home.distance) - Math.abs(b.distance - home.distance) || byName(a, b),
+			)[0] ??
+		addRockyBody(bodies, `${name} Prospect`, "Planet", home.distance * 1.5, primary.mass, 3400);
+	const innerBelt = asteroidBelts[0];
+	const belt =
+		bodies.find((body) => body.type === "Dwarf Planet") ??
+		addRockyBody(
+			bodies,
+			`${name} Drift`,
+			"Dwarf Planet",
+			innerBelt
+				? (innerBelt.minAU + innerBelt.maxAU) / 2
+				: Math.max(home.distance * 2, temperateAU * 2.7),
+			primary.mass,
+			500,
+		);
+	const cryoMoon = getCryoMoon(bodies, home, primary);
+	return {
+		homeworldBodyName: home.name,
+		frontierSeams: assignFrontierSeams(steppingStone.name, rocky.name, belt.name, cryoMoon.name),
+	};
+}
+
 // --- Main Generator ---
 
-export function generateSystem(seed: number): SystemData {
+export function generateSystem(seed: number, homeworldName?: string): SystemData {
 	const rng = seededRandom(seed);
 	const systemName = generateSystemName(rng);
 
@@ -942,11 +1094,25 @@ export function generateSystem(seed: number): SystemData {
 	// Comets
 	const comets = generateComets(rng, outerEdge, primary.mass, systemName);
 
-	return {
+	const system: SystemData = {
 		name: `${systemName} System`,
 		luminosity: primary.luminosity,
 		bodies,
 		comets,
 		asteroidBelts,
+		...bootstrapSites(bodies, primary, systemName, asteroidBelts, homeworldName),
 	};
+	// Sparse, dim systems can lack all three of the optional geology niches.
+	// Add a real hot-world candidate without changing existing orbits or consuming RNG draws.
+	if (placeAnomalies(system, seed).length < 4) {
+		addRockyBody(
+			bodies,
+			`${systemName} Sunward`,
+			"Planet",
+			Math.sqrt(primary.luminosity / 4),
+			primary.mass,
+			2400,
+		);
+	}
+	return system;
 }

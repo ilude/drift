@@ -6,6 +6,18 @@ export function seededRandom(seed: number): () => number {
 	};
 }
 
+export function nameHash(str: string): number {
+	let h = 5381;
+	for (let i = 0; i < str.length; i++) {
+		h = ((h << 5) + h + str.charCodeAt(i)) & 0x7fffffff;
+	}
+	return h;
+}
+
+export function bodyEpochAngle(bodyName: string): number {
+	return seededRandom(nameHash(bodyName))() * Math.PI * 2;
+}
+
 export function rngInt(rng: () => number, min: number, max: number): number {
 	return min + Math.floor(rng() * (max - min + 1));
 }

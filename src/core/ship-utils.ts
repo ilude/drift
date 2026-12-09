@@ -61,6 +61,8 @@ export function resolveAssignedCaptain(
 	if (ship.crew.count === 0 || resolveOperationalProfile(ship)?.positronicBridge) return undefined;
 	const officer = ship.captainId ? game.officers.get(ship.captainId) : undefined;
 	return !officer?.deceased &&
+		!officer?.stranded &&
+		(officer?.groundedUntilDay ?? 0) <= state.simTime.days &&
 		officer?.assignment?.kind === "ship" &&
 		officer.assignment.shipName === ship.data.name
 		? officer
@@ -200,7 +202,18 @@ export function resolveShipSensorLevel(ship: ShipEntry): number {
 	return resolveShipSurveyProfile(ship).level;
 }
 
+export function resolveShipArmor(ship: ShipEntry): number {
+	return ship.designStats?.armorHp ?? state.shipDesigns.get(ship.designId ?? "")?.armorHp ?? 0;
+}
+
 export const EARTH_MASS_KG = 5.972e24;
+
+export function getBaseSurveyDays(mass: number): number {
+	const minMass = 1e10;
+	const logRatio = Math.log10(Math.max(mass, minMass) / minMass);
+	const maxLog = Math.log10(EARTH_MASS_KG / minMass);
+	return Math.max(1, Math.round(1 + (logRatio / maxLog) * 39));
+}
 
 /** Body mass, scan depth, condition, and survey modifiers determine days on station. */
 export function getSurveyDuration(
@@ -209,13 +222,17 @@ export function getSurveyDuration(
 	targetLevel: number,
 	empireDurationMult = 1,
 ): number {
-	const minMass = 1e10;
-	const logRatio = Math.log10(Math.max(mass, minMass) / minMass);
-	const maxLog = Math.log10(EARTH_MASS_KG / minMass);
-	const base = Math.max(1, Math.round(1 + (logRatio / maxLog) * 39));
+	return scaleSurveyDays(getBaseSurveyDays(mass) * 3 ** (targetLevel - 1), ship, empireDurationMult);
+}
+
+/** Shared rate for regular surveys and fixed nominal anomaly investigations. */
+export function scaleSurveyDays(
+	nominalDays: number,
+	ship: ShipEntry,
+	empireDurationMult = 1,
+): number {
 	const morale = shipUsesCrewMorale(ship) ? Math.max(10, ship.crew.morale) / 100 : 1;
 	const hull = Math.max(10, ship.maintenance.hullIntegrity) / 100;
-	const levelMultiplier = 3 ** (targetLevel - 1);
 	const { speedMult } = resolveShipSurveyProfile(ship);
 	const copilotSkill = resolveOperationalProfile(ship)?.neuralCopilot
 		? (resolveAssignedCaptain(ship)?.skills.survey ?? 0)
@@ -224,7 +241,7 @@ export function getSurveyDuration(
 	return Math.max(
 		1,
 		Math.ceil(
-			(base * levelMultiplier * state.surveyMultiplier * empireDurationMult) /
+			(nominalDays * state.surveyMultiplier * empireDurationMult) /
 				(morale * hull * speedMult * captainSpeedMult),
 		),
 	);

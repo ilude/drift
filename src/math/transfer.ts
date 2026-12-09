@@ -1,4 +1,10 @@
-import type { BodyData, BodyEntry, HohmannResult, Vector3Like } from "../types";
+import {
+	type BodyData,
+	type BodyEntry,
+	type HohmannResult,
+	isCometEntry,
+	type Vector3Like,
+} from "../types";
 import {
 	DAYS_PER_YEAR,
 	DIST_SCALE,
@@ -6,6 +12,7 @@ import {
 	keplerRadius,
 	MOON_DIST_SCALE,
 	meanToTrue,
+	moonSemimajorAxisAU,
 	orbitSpeed,
 	orbitToWorld,
 	scaleDist,
@@ -303,28 +310,56 @@ export function bodyAUFromPosition(body: BodyEntry): number {
 	return (worldR / DIST_SCALE) ** 2;
 }
 
-/**
- * Compute straight-line distance in km between two bodies.
- * Uses actual angular positions to compute chord distance in AU space,
- * so bodies on opposite sides of the star have the correct large distance.
- */
-function transferRadiusAU(body: BodyEntry): number {
-	return body.data.distance > 0 && !body.isMoon ? body.data.distance : bodyAUFromPosition(body);
+function orbitAxisAU(body: BodyEntry): number {
+	if (body.orbitalParent && !body.isShip && !body.isComet) {
+		return moonSemimajorAxisAU(body.data.period, body.orbitalParent.data.mass + body.data.mass);
+	}
+	return isCometEntry(body) ? body.data.a : body.data.distance;
 }
 
-/** Maximum separation for the same orbital radii used by the leg planner. */
+export function worldPositionToAU({ x, y = 0, z }: Vector3Like, radiusAU?: number): Vector3Like {
+	const worldR = Math.hypot(x, y, z);
+	const factor = worldR > 0 ? (radiusAU || (worldR / DIST_SCALE) ** 2) / worldR : 0;
+	return { x: x * factor, y: y * factor, z: z * factor };
+}
+
+type OrbitalPhase = (body: BodyEntry) => number;
+
+export function canonicalPositionAU(body: BodyEntry, phaseAt?: OrbitalPhase): Vector3Like {
+	const angle = phaseAt ? phaseAt(body) : body.angle;
+	if (!Number.isFinite(angle)) {
+		// Belt proxies have no Kepler elements. Their positions use unmodified sqrt(AU) scaling.
+		return worldPositionToAU(body.mesh.position, body.data.distance);
+	}
+	const e = "e" in body.data ? (body.data.e ?? 0) : 0;
+	const theta = meanToTrue(angle, e);
+	const r = keplerRadius(orbitAxisAU(body), e, theta);
+	const x = r * Math.cos(theta);
+	const z = r * Math.sin(theta);
+	if (isCometEntry(body)) {
+		const { incRad, nodeRad, periRad } = body.data;
+		return { ...orbitToWorld(x, z, incRad, nodeRad, periRad) };
+	}
+	const parent = body.orbitalParent && canonicalPositionAU(body.orbitalParent, phaseAt);
+	return { x: x + (parent?.x ?? 0), y: parent?.y ?? 0, z: z + (parent?.z ?? 0) };
+}
+
+function apoapsisAU(body: BodyEntry): number {
+	return orbitAxisAU(body) * (1 + ("e" in body.data ? body.data.e : 0));
+}
+
+/** Maximum separation, using local orbits for bodies sharing a primary. */
 export function oppositionDistanceKm(a: BodyEntry, b: BodyEntry): number {
-	return (transferRadiusAU(a) + transferRadiusAU(b)) * AU_TO_KM;
+	if (a === b) return 0;
+	const primaryA = a.orbitalParent ?? a;
+	const primaryB = b.orbitalParent ?? b;
+	const moonOffsets = (a.orbitalParent ? apoapsisAU(a) : 0) + (b.orbitalParent ? apoapsisAU(b) : 0);
+	const stellarSeparation = primaryA === primaryB ? 0 : apoapsisAU(primaryA) + apoapsisAU(primaryB);
+	return (moonOffsets + stellarSeparation) * AU_TO_KM;
 }
 
-export function distanceKmBetween(a: BodyEntry, b: BodyEntry): number {
-	const auA = transferRadiusAU(a);
-	const auB = transferRadiusAU(b);
-	const angleA = Math.atan2(a.mesh.position.z, a.mesh.position.x);
-	const angleB = Math.atan2(b.mesh.position.z, b.mesh.position.x);
-	const axAU = Math.cos(angleA) * auA;
-	const azAU = Math.sin(angleA) * auA;
-	const bxAU = Math.cos(angleB) * auB;
-	const bzAU = Math.sin(angleB) * auB;
-	return Math.hypot(bxAU - axAU, bzAU - azAU) * AU_TO_KM;
+export function distanceKmBetween(a: BodyEntry, b: BodyEntry, phaseAt?: OrbitalPhase): number {
+	const pa = canonicalPositionAU(a, phaseAt);
+	const pb = canonicalPositionAU(b, phaseAt);
+	return Math.hypot(pb.x - pa.x, pb.y - pa.y, pb.z - pa.z) * AU_TO_KM;
 }

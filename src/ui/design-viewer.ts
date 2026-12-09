@@ -48,14 +48,22 @@ function buildSnapshot() {
 			const missing = [part.prerequisiteTech, ...(part.additionalTechs ?? [])].find(
 				(tech) => tech && !state.researchedTechs.has(tech),
 			);
-			return { ...part, locked: !!missing, research: researchDetails(missing ?? null) };
+			const findLocked =
+				!!part.prerequisiteFind && !state.frontier.findUnlocks?.includes(part.prerequisiteFind);
+			return { ...part, locked: !!missing || findLocked, research: researchDetails(missing ?? null) };
 		}),
 		hullMaterials: HULL_MATERIALS.map((material) => ({
 			...material,
 			locked: !!material.prerequisiteTech && !state.researchedTechs.has(material.prerequisiteTech),
 			research: researchDetails(material.prerequisiteTech),
 		})),
-		presets: DESIGN_PRESETS.map(({ role, label }) => ({ role, label, draft: getPresetDraft(role) })),
+		presets: DESIGN_PRESETS.map(({ id, role, label }) => ({
+			id,
+			role,
+			label,
+			draft: getPresetDraft(id),
+		})),
+		homeworldBodyName: state.homeworldBodyName,
 		yards: [...state.colonies.values()]
 			.filter((c) => c.installations.shipyard > 0)
 			.map((c) => c.bodyName),
@@ -78,6 +86,8 @@ function queueDesignProblem(design: ShipDesign | undefined): string | null {
 	const { issues } = evaluateDesign(
 		{ ...design, engineDesign: state.engineDesigns.get(design.engineDesignId) },
 		state.researchedTechs,
+		undefined,
+		state.frontier.findUnlocks,
 	);
 	return issues.find((issue) => issue.severity === "block")?.message ?? null;
 }
@@ -179,6 +189,7 @@ function isShipDraft(value: unknown): value is ShipDesignDraft {
 		(value.hullMaterial === undefined ||
 			HULL_MATERIALS.some((material) => material.id === value.hullMaterial)) &&
 		(value.role === undefined || DESIGN_PRESETS.some((p) => p.role === value.role)) &&
+		(value.presetId === undefined || DESIGN_PRESETS.some((p) => p.id === value.presetId)) &&
 		Array.isArray(value.components) &&
 		value.components.every(
 			(slot) =>

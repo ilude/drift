@@ -2,13 +2,13 @@ import { describe, expect, it } from "vitest";
 import { getSolSystem } from "../data/sol-data";
 import { computeSiteProfile, hasSiteFieldSynergy } from "../math/site";
 
-const { bodies, luminosity } = getSolSystem();
+const { bodies, luminosity, homeworldBodyName } = getSolSystem();
 
 function solSite(name: string, parentName?: string, techs?: ReadonlySet<string>, shielded = false) {
 	const parent = bodies.find((body) => body.name === parentName);
 	const body = (parent?.moons ?? bodies).find((candidate) => candidate.name === name);
 	if (!body) throw new Error(`Missing Sol body: ${name}`);
-	return computeSiteProfile(body, parent, luminosity, techs, shielded);
+	return computeSiteProfile(body, parent, luminosity, techs, shielded, name === homeworldBodyName);
 }
 
 describe("planetary comparative advantage", () => {

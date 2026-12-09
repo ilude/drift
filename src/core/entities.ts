@@ -1,4 +1,5 @@
-import { orbitSpeed } from "../math/orbit";
+import { inclinedPosition, orbitSpeed } from "../math/orbit";
+import { canonicalPositionAU, worldPositionToAU } from "../math/transfer";
 import type {
 	AsteroidBeltEntry,
 	AsteroidInfo,
@@ -11,6 +12,7 @@ import type {
 import { isPlanetEntry, isShipEntry } from "../types";
 import { err, ok } from "./result";
 import { state } from "./state";
+import { bodyEpochAngle } from "./utils";
 
 // --- Internal maps ---
 
@@ -95,6 +97,35 @@ export function resolveEntity(name: string): Result<ResolvedEntity> {
 	}
 
 	return err();
+}
+
+/** Physical position at a simulation day, independent of rendering, LOD, and tab visibility. */
+export function entityPositionAU(name: string, day: number) {
+	const body = bodyMap.get(name);
+	if (body)
+		return canonicalPositionAU(body, (entry) => bodyEpochAngle(entry.data.name) + entry.speed * day);
+	const hit = asteroidMap.get(name);
+	if (!hit) return;
+	const { asteroid, beltEntry } = hit;
+	const i = asteroid.beltIndex ?? 0;
+	if (asteroid.epochAngle === undefined) {
+		const { positions } = beltEntry;
+		return worldPositionToAU(
+			{ x: positions[i * 3], y: positions[i * 3 + 1], z: positions[i * 3 + 2] },
+			asteroid.au,
+		);
+	}
+	const angle = asteroid.epochAngle + orbitSpeed(asteroid.period) * day;
+	return {
+		...inclinedPosition(
+			asteroid.au * Math.cos(angle),
+			asteroid.au * Math.sin(angle),
+			beltEntry.cosNode[i],
+			beltEntry.sinNode[i],
+			beltEntry.cosInc[i],
+			beltEntry.sinInc[i],
+		),
+	};
 }
 
 export function findBody(name: string): Result<BodyEntry> {

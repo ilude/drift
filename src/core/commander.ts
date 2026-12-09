@@ -33,6 +33,7 @@ import {
 	resolveShipSensorLevel,
 	shipUsesCrewMorale,
 } from "./ship-utils";
+import { getDepartureWeatherHold } from "./site-profiles";
 import { state } from "./state";
 import { computeSurveyPlan } from "./survey-planner";
 
@@ -165,6 +166,13 @@ export function checkHoldForTanker(ship: ShipEntry, result: CommandResult): Comm
 	if (result.action !== "survey" && result.action !== "transfer") return null;
 	if (isTankerInboundFor(ship.data.name)) return { action: "idle" };
 	return null;
+}
+
+export function checkHoldForFlare(ship: ShipEntry, result: CommandResult): CommandResult | null {
+	if (result.action !== "survey" && result.action !== "transfer") return null;
+	return getDepartureWeatherHold(ship, result.target)
+		? { action: "idle", holdReason: "solar-flare" }
+		: null;
 }
 
 function hasUnsurvedWorkAtHost(hostName: string, maxSurveyLevel: number): boolean {
@@ -310,6 +318,8 @@ function scoreDeferMaintenance(ship: ShipEntry, base: CommandResult): ScoredActi
 }
 
 function scoreDecision(ship: ShipEntry, result: CommandResult): ScoredAction {
+	const hold = checkHoldForFlare(ship, result);
+	if (hold) return { action: hold, score: 0.85, safety: true };
 	const candidates: ScoredAction[] = [{ action: result, score: 0.5 }];
 	for (const scorer of [
 		scorePreemptiveService,
@@ -344,8 +354,11 @@ export function resolveShipDirective(ship: ShipEntry, orders: DirectiveOrders): 
 	)
 		return { source: "physical" };
 	const immediate = ship.immediateCommand;
-	if (immediate && isExecutableOrder(ship, immediate))
-		return { source: "immediate", command: commandToResult(immediate.command, immediate.target) };
+	if (immediate && isExecutableOrder(ship, immediate)) {
+		const command = commandToResult(immediate.command, immediate.target);
+		const hold = checkHoldForFlare(ship, command);
+		return hold ? { source: "safety", command: hold } : { source: "immediate", command };
+	}
 	if (orders.safety) return { source: "safety", command: orders.safety };
 	const fleet = orders.fleet ?? getFleetDirective(ship);
 	if (fleet) return { source: "fleet", command: fleet };
@@ -395,7 +408,9 @@ export function commanderDecide(ship: ShipEntry): Result<CommandResult> {
 	if (!found) return err();
 	const immediate = ship.immediateCommand;
 	const best =
-		immediate && isExecutableOrder(ship, immediate) ? result : scoreDecision(ship, result).action;
+		immediate && isExecutableOrder(ship, immediate)
+			? (checkHoldForFlare(ship, result) ?? result)
+			: scoreDecision(ship, result).action;
 	prepareCommanderAction(ship, best);
 	return ok(best);
 }

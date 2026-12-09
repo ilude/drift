@@ -10,8 +10,10 @@ import type {
 const WORKFORCE_RATIO = 0.45;
 const SCHOOL_SUPPLIES_PER_DAY = 25;
 const SUPPLY_CONSUMPTION_RATE = 0.001;
-const EARTH_CIVILIAN_AGRICULTURE = 4.999e9;
+const HOMEWORLD_CIVILIAN_AGRICULTURE = 4.999e9;
 const HYDROPONICS_SUPPLIES_PER_DAY = 600;
+export const SUPPLIES_KG_PER_UNIT = 0.2;
+const SHIPYARD_RESOURCE_COST = { iron: 1000, copper: 300, aluminum: 200, silicon: 100 };
 
 export interface ConstructionDefinition {
 	id: ColonyInstallationId;
@@ -85,7 +87,7 @@ export const CONSTRUCTION_DEFS: ConstructionDefinition[] = [
 		name: "Shipyard",
 		bpCost: 180,
 		description: "Builds ships from saved designs and adds capacity for naval training and refits.",
-		resourceCost: { iron: 1000, copper: 300, aluminum: 200, silicon: 100 },
+		resourceCost: SHIPYARD_RESOURCE_COST,
 	},
 	{
 		id: "automated-mine",
@@ -143,7 +145,7 @@ export const INSTALLATION_WORKERS: Record<keyof ColonyInstallations, number> = {
 	school: 25_000,
 	academy: 50_000,
 	storage: 0,
-	shipyard: 250_000,
+	shipyard: 25_000,
 	automatedMine: 0,
 	massDriver: 0,
 	fuelRefinery: 50_000,
@@ -188,18 +190,22 @@ export function computeSupplyDrain(
 export interface ColonyEnvironment {
 	habitability?: number;
 	supplyUpkeep?: number;
+	isHomeworld?: boolean;
 }
 
 export function getColonyDailySupplyDrain(
 	colony: ColonyState,
 	supplyMultiplier: number,
-	{ habitability = colony.habitability, supplyUpkeep = 1 }: ColonyEnvironment = {},
+	{
+		habitability = colony.habitability,
+		supplyUpkeep = 1,
+		isHomeworld = false,
+	}: ColonyEnvironment = {},
 ): number {
 	if (colony.population <= 0) return 0;
-	const dependentPopulation =
-		colony.bodyName === "Earth"
-			? Math.max(0, colony.population - EARTH_CIVILIAN_AGRICULTURE)
-			: colony.population / Math.max(0.1, habitability);
+	const dependentPopulation = isHomeworld
+		? Math.max(0, colony.population - HOMEWORLD_CIVILIAN_AGRICULTURE)
+		: colony.population / Math.max(0.1, habitability);
 	return (
 		computeSupplyDrain(dependentPopulation, supplyMultiplier, 1) * supplyUpkeep +
 		((colony.installations.school ?? 0) * SCHOOL_SUPPLIES_PER_DAY +
@@ -297,6 +303,15 @@ export const PRODUCTION_DEFS: readonly ProductionDefinition[] = [
 		resourceCost: { iron: 500, copper: 200, aluminum: 100, silicon: 50 },
 	},
 	{
+		id: "flat-shipyard",
+		name: "Shipyard (flat-packed)",
+		bpCost: 180,
+		massKg: 2000,
+		installation: "shipyard",
+		description: "Flat-packed shipyard for building ships at a staffed colony.",
+		resourceCost: SHIPYARD_RESOURCE_COST,
+	},
+	{
 		id: "flat-fuel-depot",
 		massKg: 500,
 		installation: "fuelDepot",
@@ -374,6 +389,19 @@ export function spendMinerals(
 	}
 	project.progressBp = plan.complete ? project.totalBp : project.progressBp + plan.bp;
 	return plan;
+}
+
+export function spendColonyMinerals(
+	colony: ColonyState,
+	project: MineralProject,
+	allocatedBp: number,
+) {
+	const spend = spendMinerals(project, colony.stockpile.resources, allocatedBp);
+	if (colony.localMethane !== undefined) {
+		const methane = spend.payments.find(([id]) => id === "methane")?.[1] ?? 0;
+		colony.localMethane = Math.max(0, colony.localMethane - methane);
+	}
+	return spend;
 }
 
 export function canAffordConstruction(

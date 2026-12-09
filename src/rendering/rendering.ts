@@ -1,7 +1,8 @@
 import type * as THREE from "three";
-import { findAsteroidEntity, findBody } from "../core/entities";
+import { getPendingCrisis } from "../core/crises";
+import { findAsteroidEntity, findBody, findStar } from "../core/entities";
 import { gameLog, state } from "../core/state";
-import { adjustTransferBudget } from "../core/transfers";
+import { isShipTransferDue } from "../core/transfers";
 import {
 	inclinedPosition,
 	keplerRadius,
@@ -12,7 +13,6 @@ import {
 } from "../math/orbit";
 import {
 	captureBlendPosition,
-	checkTransferArrival,
 	computeResplineKnots,
 	shouldRespline as shouldResplineCheck,
 } from "../math/transfer";
@@ -20,18 +20,61 @@ import { moonOrbitScale } from "../math/visual";
 import type { CategoryKey, PlanetEntry, ShipEntry } from "../types";
 import { isCometEntry, isShipEntry } from "../types";
 import { COMET_TRAIL_STEP_ARC } from "./bodies";
-import { camera, ZOOM_BASE } from "./scene";
+import { OperationsOverlay } from "./operations-overlay";
+import { camera, scene, ZOOM_BASE } from "./scene";
 import {
 	asteroidProxy,
 	completeTransfer,
 	hermiteDerivative,
-	SHIP_LOCAL_ORBIT,
 	stationKeepingOffset,
 	stationKeepingPosition,
 	transferPosition,
 } from "./ship-transfer";
 
 const TWO_PI = Math.PI * 2;
+
+export let operationsOverlay: OperationsOverlay | undefined;
+let operationsVisible = true;
+
+function resolveOverlayAnchor(name: string) {
+	const [entry] = findBody(name);
+	if (entry) {
+		return {
+			readPosition: (out: THREE.Vector3) => {
+				out.copy(entry.mesh.position);
+			},
+			radius: entry.screenSize,
+		};
+	}
+	const [hit] = findAsteroidEntity(name);
+	if (!hit) return undefined;
+	const offset = (hit.asteroid.beltIndex ?? 0) * 3;
+	return {
+		readPosition: (out: THREE.Vector3) => {
+			out.fromArray(hit.beltEntry.positions, offset);
+		},
+	};
+}
+
+export function createOperationsOverlay(): void {
+	const [star] = findStar();
+	operationsOverlay = new OperationsOverlay(
+		resolveOverlayAnchor,
+		star ? resolveOverlayAnchor(star.data.name) : undefined,
+	);
+	operationsOverlay.visible = operationsVisible;
+	scene.add(operationsOverlay.group);
+}
+
+export function disposeOperationsOverlay(): void {
+	operationsOverlay?.dispose();
+	operationsOverlay = undefined;
+}
+
+export function setOperationsOverlayVisible(visible: boolean): void {
+	operationsVisible = visible;
+	if (operationsOverlay) operationsOverlay.visible = visible;
+}
 
 export function buildTrailIndices(
 	head: number,
@@ -71,7 +114,20 @@ export function updateAsteroids(dt: number): void {
 	const fovScale = 2 * Math.tan(((camera.fov * Math.PI) / 180) * 0.5);
 
 	state.asteroidBelts.forEach(
-		({ belt, positions, angles, radii, speeds, cosInc, sinInc, cosNode, sinNode, count, points }) => {
+		({
+			belt,
+			positions,
+			angles,
+			radii,
+			speeds,
+			cosInc,
+			sinInc,
+			cosNode,
+			sinNode,
+			count,
+			points,
+			asteroids,
+		}) => {
 			// Estimate belt screen-space diameter: belt radius in world units / camera distance.
 			const midAU = (belt.minAU + belt.maxAU) * 0.5;
 			const beltWorldR = scaleDist(midAU);
@@ -80,7 +136,9 @@ export function updateAsteroids(dt: number): void {
 			if (screenPixels < 2) return; // belt is sub-pixel; skip update, keep cached positions
 
 			for (let i = 0; i < count; i++) {
-				angles[i] += speeds[i] * simDt;
+				const epoch = asteroids[i]?.epochAngle;
+				angles[i] =
+					epoch === undefined ? angles[i] + speeds[i] * simDt : epoch + state.simTime.days * speeds[i];
 				const r = radii[i];
 				const x = Math.cos(angles[i]) * r;
 				const z = Math.sin(angles[i]) * r;
@@ -113,7 +171,7 @@ function resolveTarget(name: string | undefined | null) {
 /** Update ship angle and mesh position while it is station-keeping. */
 function updateOrbitingShip(entry: ShipEntry, simDt: number): void {
 	entry.angle += entry.speed * simDt;
-	const host = resolveTarget(entry.hostPlanetName);
+	const host = resolveTarget(entry.stationTarget ?? entry.hostPlanetName);
 	if (host) {
 		const pos = stationKeepingPosition(host, entry.angle);
 		entry.mesh.position.set(pos.x, pos.y, pos.z);
@@ -127,7 +185,8 @@ function maybeResplineTransfer(
 	tEased: number,
 	elapsed: number,
 ): void {
-	const t = Math.min(elapsed / entry.transferTimeDays, 1);
+	const duration = entry.visualDurationDays ?? entry.transferTimeDays;
+	const t = Math.min(elapsed / duration, 1);
 	if (t >= 0.8) {
 		// In capture-blend zone — just track target position lightly, skip expensive respline check.
 		const tgtY = tgt.mesh.position.y ?? 0;
@@ -155,7 +214,7 @@ function maybeResplineTransfer(
 
 	if (shouldResplineCheck(endpointDeltaSq, remainingDistSq)) {
 		gameLog(
-			`[re-spline] ${entry.data.name}: deltaSq=${endpointDeltaSq.toFixed(3)} t=${t.toFixed(4)} remaining=${(entry.transferTimeDays - elapsed).toFixed(1)}d fuel=${entry.fuelKg.toFixed(0)}kg fuelBudget=${entry.transferFuelTotal.toFixed(0)}kg`,
+			`[re-spline] ${entry.data.name}: deltaSq=${endpointDeltaSq.toFixed(3)} t=${t.toFixed(4)} remaining=${(duration - elapsed).toFixed(1)}d fuel=${entry.fuelKg.toFixed(0)}kg fuelBudget=${entry.transferFuelTotal.toFixed(0)}kg`,
 		);
 		const curPos = transferPosition(entry, tEased);
 		const curDeriv = hermiteDerivative(
@@ -173,15 +232,9 @@ function maybeResplineTransfer(
 			entry.t1z,
 			tEased,
 		);
-		const remainingDays = Math.max(entry.transferTimeDays - elapsed, 0.01);
+		const remainingDays = duration - elapsed;
 		const newTarget = { x: newP1x, y: newP1y, z: newP1z };
-		const knots = computeResplineKnots(
-			curPos,
-			curDeriv,
-			newTarget,
-			remainingDays,
-			entry.transferTimeDays,
-		);
+		const knots = computeResplineKnots(curPos, curDeriv, newTarget, remainingDays, duration);
 
 		entry.p0x = knots.p0x;
 		entry.p0y = knots.p0y;
@@ -195,7 +248,8 @@ function maybeResplineTransfer(
 		entry.t1x = knots.t1x;
 		entry.t1y = knots.t1y;
 		entry.t1z = knots.t1z;
-		adjustTransferBudget(entry, remainingDays);
+		entry.visualStartTime = state.simTime.days;
+		entry.visualDurationDays = remainingDays;
 	} else {
 		// Light endpoint update: just track the target position
 		entry.p1x = newP1x;
@@ -234,59 +288,20 @@ function injectSubstepTrail(entry: ShipEntry, simDt: number, tNow: number): bool
 	return true;
 }
 
-/** Check if the transfer is done and finalize it if so. */
-function checkTransferCompletion(
-	entry: ShipEntry,
-	tgt: ReturnType<typeof resolveTarget>,
-	elapsedNow: number,
-	tNow: number,
-): void {
-	const distToTarget = tgt
-		? Math.sqrt(
-				(entry.mesh.position.x - tgt.mesh.position.x) ** 2 +
-					(entry.mesh.position.y - (tgt.mesh.position.y ?? 0)) ** 2 +
-					(entry.mesh.position.z - tgt.mesh.position.z) ** 2,
-			)
-		: Number.POSITIVE_INFINITY;
-
-	if (Math.floor(state.simTime.days * 30) % 30 === 0) {
-		gameLog(
-			`[transfer] ${entry.data.name}: tNow=${tNow.toFixed(4)} elapsed=${elapsedNow.toFixed(2)}d/${entry.transferTimeDays.toFixed(2)}d dist=${distToTarget.toFixed(3)} fuel=${entry.fuelKg.toFixed(0)}kg stationOrbit=${SHIP_LOCAL_ORBIT}`,
-		);
-	}
-
-	const arrival = checkTransferArrival(
-		elapsedNow,
-		entry.transferTimeDays,
-		distToTarget,
-		SHIP_LOCAL_ORBIT,
-	);
-	if (arrival.arrived) {
-		gameLog(
-			`[transfer-complete] ${entry.data.name}: reason=${arrival.reason} dist=${distToTarget.toFixed(3)} t=${tNow.toFixed(4)} fuel=${entry.fuelKg.toFixed(0)}kg`,
-		);
-		const entryAngle = tgt
-			? Math.atan2(
-					entry.mesh.position.z - tgt.mesh.position.z,
-					entry.mesh.position.x - tgt.mesh.position.x,
-				)
-			: 0;
-		completeTransfer(entry, entryAngle);
-	}
-}
-
 /** Update a transferring ship's position for this frame, then check for completion. */
 function updateTransferringShip(entry: ShipEntry, simDt: number): void {
-	const elapsed = state.simTime.days - entry.transferStartTime;
-	const t = Math.min(elapsed / entry.transferTimeDays, 1);
+	const due = isShipTransferDue(entry);
+	if (due && getPendingCrisis(entry)?.id === "reactor-scram") return;
+	const elapsed = state.simTime.days - (entry.visualStartTime ?? entry.transferStartTime);
+	const t = Math.min(elapsed / (entry.visualDurationDays ?? entry.transferTimeDays), 1);
 	const tEased = t * t * (3 - 2 * t);
 
 	const tgt = resolveTarget(entry.transferTarget);
 	if (tgt) maybeResplineTransfer(entry, tgt, tEased, elapsed);
 
-	// Re-read elapsed after potential re-spline (transferStartTime may have changed)
-	const elapsedNow = state.simTime.days - entry.transferStartTime;
-	const tNow = Math.min(elapsedNow / entry.transferTimeDays, 1);
+	// Re-read elapsed after potential re-spline (the visual clock may have changed)
+	const elapsedNow = state.simTime.days - (entry.visualStartTime ?? entry.transferStartTime);
+	const tNow = Math.min(elapsedNow / (entry.visualDurationDays ?? entry.transferTimeDays), 1);
 	const tEasedNow = tNow * tNow * (3 - 2 * tNow);
 	const p = transferPosition(entry, tEasedNow);
 
@@ -305,7 +320,10 @@ function updateTransferringShip(entry: ShipEntry, simDt: number): void {
 		applyTrailFade(entry.trail);
 		flushTrailGeometry(entry.trail);
 	}
-	checkTransferCompletion(entry, tgt, elapsedNow, tNow);
+	if (due) {
+		const angle = tgt ? Math.atan2(final.z - tgt.mesh.position.z, final.x - tgt.mesh.position.x) : 0;
+		completeTransfer(entry, angle);
+	}
 }
 
 /** Update mesh position for a comet body. */
@@ -501,20 +519,15 @@ function advanceBodyPosition(
 ): boolean {
 	if (entry.data.distance === 0 && !isCometEntry(entry) && !isShipEntry(entry)) return false;
 
-	// Skip invisible moons
-	if (entry.isMoon && !entry.mesh.visible) {
-		entry.angle += entry.speed * simDt;
+	// Keep moon coordinates current for nearby ships and map overlays even when
+	// the moon is culled. Skip trail/cloud work for offscreen or subpixel moons.
+	if (
+		entry.isMoon &&
+		(!entry.mesh.visible ||
+			(entry.parentMesh && (entry.parentMesh.userData.baseSize ?? 1) * zoomFactor < 2))
+	) {
+		updateBodyPosition(entry, simDt, moonScale);
 		return false;
-	}
-
-	// Skip full orbit math for moons when parent is too small on screen
-	if (entry.isMoon && entry.parentMesh) {
-		const parentScreenSize = (entry.parentMesh.userData.baseSize ?? 1) * zoomFactor;
-		if (parentScreenSize < 2) {
-			entry.angle += entry.speed * simDt;
-			entry.mesh.position.copy(entry.parentMesh.position);
-			return false;
-		}
 	}
 
 	dispatchPosition(entry, simDt, moonScale);
@@ -544,8 +557,12 @@ function updateSingleBody(
 	recordTrailSample(entry, simDt, camDist);
 }
 
-export function updatePositions(dt: number, camDist: number, initialize = false): void {
-	const simDt = dt * state.timeSpeed;
+export function updatePositions(
+	dt: number,
+	camDist: number,
+	initialize = false,
+	simDt = dt * state.timeSpeed,
+): void {
 	if (simDt === 0 && !initialize) return;
 
 	const zoomFactor = ZOOM_BASE / camDist;

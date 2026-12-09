@@ -1,7 +1,6 @@
 import { findResearch, hasEmpireEffect, type ResearchDefinition } from "../data/research";
 import { getResourceDef } from "../data/resources";
 import { allocateCapacity } from "../math/capacity-allocation";
-import { DIST_SCALE } from "../math/orbit";
 import {
 	computeShipBuildPoints,
 	computeShipResourceCost,
@@ -9,7 +8,7 @@ import {
 } from "../math/ship-design-calc";
 import { AU_TO_KM } from "../math/ship-physics";
 import { getHarshTraining, hasSiteFieldSynergy, isCryoResearch, isSolidSite } from "../math/site";
-import { distanceKmBetween } from "../math/transfer";
+import { canonicalPositionAU, distanceKmBetween } from "../math/transfer";
 import type {
 	BodyEntry,
 	ColonyConstructionProject,
@@ -38,9 +37,15 @@ import {
 	INSTALLATION_KEYS,
 	INSTALLATION_WORKERS,
 	planMineralSpend,
-	spendMinerals,
+	spendColonyMinerals,
 } from "./colony-economy";
 import { findAsteroidEntity, findBody } from "./entities";
+import {
+	isScientistFieldAssigned,
+	recordLocalRefining,
+	recordOffworldOreDelivery,
+	tickFieldExpedition,
+} from "./frontier";
 import {
 	defaultGovernorPolicy,
 	GOVERNOR_LOG_LIMIT,
@@ -121,12 +126,6 @@ export function rebuildProjectIndex(): void {
 
 export function getProjectsForColony(bodyName: string): Set<ColonyResearchProject> {
 	return _projectsByColony.get(bodyName) ?? new Set();
-}
-
-function bodyDistanceAU(body: BodyEntry): number {
-	if (body.data.distance > 0 && !body.isMoon) return body.data.distance;
-	const { x, y, z } = body.mesh.position;
-	return (Math.hypot(x, y, z) / DIST_SCALE) ** 2;
 }
 
 function clampBonus(value: number): number {
@@ -225,7 +224,7 @@ function createColony(
 			fuelKg: stockpile?.fuelKg ?? 0,
 			supplies: stockpile?.supplies ?? 0,
 			resources: { ...(stockpile?.resources ?? {}) },
-			flatPacked: {},
+			flatPacked: { ...(stockpile?.flatPacked ?? {}) },
 		},
 		researchPoints: 0,
 		constructionProjects: [],
@@ -251,76 +250,44 @@ export function seedStartingColonies(): void {
 	rebuildProjectIndex();
 	state.gameLog = [];
 
-	const [earth] = findBody("Earth");
-	if (earth && isPlanetEntry(earth)) {
-		state.colonies.set(
-			earth.data.name,
-			createColony(
-				earth.data.name,
-				"Earth Colony",
-				5_000_000_000,
-				{
-					constructionFactory: 4,
-					repairYard: 4,
-					fuelDepot: 4,
-					mine: 2,
-					lab: 4,
-					school: 1,
-					academy: 1,
-					storage: 6,
-					shipyard: 1,
-					automatedMine: 0,
-					massDriver: 0,
-					fuelRefinery: 1,
-					hydroponics: 0,
+	const home = state.homeworldBodyName;
+	const [body] = findBody(home);
+	if (!body || !isPlanetEntry(body)) return;
+	state.colonies.set(
+		home,
+		createColony(
+			home,
+			`${home} Colony`,
+			5_000_000_000,
+			{
+				constructionFactory: 4,
+				repairYard: 4,
+				fuelDepot: 4,
+				mine: 2,
+				lab: 4,
+				school: 1,
+				academy: 1,
+				storage: 6,
+				shipyard: 3,
+				automatedMine: 0,
+				massDriver: 0,
+				fuelRefinery: 1,
+				hydroponics: 1,
+			},
+			{
+				fuelKg: 60_000,
+				supplies: 102_500,
+				resources: { iron: 15_000, aluminum: 8_000, copper: 4_000, silicon: 3_000, methane: 10_000 },
+				flatPacked: {
+					"flat-outpost-kit": 1,
+					"flat-mine": 1,
+					"flat-habitat-pod": 1,
+					"flat-fuel-depot": 1,
 				},
-				{
-					fuelKg: 2_000_000,
-					supplies: 102_500,
-					resources: {
-						iron: 15_000,
-						aluminum: 8_000,
-						copper: 4_000,
-						silicon: 3_000,
-						methane: 10_000,
-					},
-				},
-			),
-		);
-		seedPersonnel(earth.data.name, 5, true);
-		return;
-	}
-
-	const fallback = state.bodyMeshes.find((entry) => isPlanetEntry(entry) && isSolidSite(entry.data));
-	if (!fallback || !isPlanetEntry(fallback)) return;
-
-	const colony = createColony(
-		fallback.data.name,
-		`${fallback.data.name} Colony`,
-		250_000,
-		{
-			constructionFactory: 1,
-			repairYard: 1,
-			fuelDepot: 1,
-			mine: 1,
-			lab: 1,
-			school: 0,
-			academy: 0,
-			storage: 2,
-			shipyard: 0,
-			automatedMine: 0,
-			massDriver: 0,
-			fuelRefinery: 0,
-			hydroponics: 0,
-		},
-		{
-			fuelKg: 100_000,
-			resources: { iron: 3_000, aluminum: 1_500, copper: 1_000, silicon: 1_000, methane: 500 },
-		},
+			},
+		),
 	);
-	colony.stockpile.supplies = 120 * dailySupplyDrain(colony);
-	state.colonies.set(colony.bodyName, colony);
-	seedPersonnel(colony.bodyName, 2, false);
+	seedPersonnel(home, 5, true);
 }
 
 export function seedMissingStartingCommandStaff(saved: SavedStateData): void {
@@ -347,7 +314,7 @@ function getProject(techId: string): Result<ColonyResearchProject> {
 }
 
 function canStartProject(scientist: ScientistState, techId: string): boolean {
-	if (state.researchedTechs.has(techId)) return false;
+	if (state.researchedTechs.has(techId) || isScientistFieldAssigned(scientist.id)) return false;
 	const [def, found] = getResearchDef(techId);
 	if (!found) return false;
 	for (const prereq of def.prerequisites) {
@@ -408,6 +375,8 @@ export function queueResearchProjectForScientist(
 		return { ok: false, message: "Choose a scientist stationed at a colony." };
 	if (!getResearchDef(techId)[1] || state.researchedTechs.has(techId))
 		return { ok: false, message: "Choose an unfinished research technology." };
+	if (isScientistFieldAssigned(scientistId))
+		return { ok: false, message: "This scientist is assigned to a field expedition." };
 	if (scientist.activeProjectTechId === techId || scientist.projectQueue.includes(techId))
 		return { ok: false, message: "This scientist already has that project." };
 	if (state.researchProjects.get(techId)?.leadScientistId)
@@ -486,6 +455,7 @@ export function setResearchPaused(techId: string, paused: boolean): boolean {
 	}
 	if (
 		!scientist ||
+		isScientistFieldAssigned(scientist.id) ||
 		scientist.activeProjectTechId !== null ||
 		scientist.colonyBodyName !== project.colonyBodyName
 	)
@@ -749,11 +719,10 @@ export function getRefuelQualityForShip(ship: ShipEntry): number {
 	return found ? Math.max(0.1, qualities.refuel) : state.depotQuality;
 }
 
-function resolveHostAU(hostPlanetName: string): number {
-	const [host, hostFound] = findBody(hostPlanetName);
-	if (hostFound) return bodyDistanceAU(host);
-	const [astResult, astFound] = findAsteroidEntity(hostPlanetName);
-	return astFound ? astResult.asteroid.au : -1;
+function colonySeparationKm(body: PlanetEntry, host: BodyEntry | null, asteroidAU: number): number {
+	if (host) return distanceKmBetween(body, host);
+	const { x, y, z } = canonicalPositionAU(body);
+	return Math.abs(Math.hypot(x, y, z) - asteroidAU) * AU_TO_KM;
 }
 
 export function getNearestColonyForShip(
@@ -761,8 +730,9 @@ export function getNearestColonyForShip(
 	qualifies = canRefuel,
 ): Result<PlanetEntry> {
 	const station = ship.stationTarget ?? ship.hostPlanetName;
-	const hostAU = resolveHostAU(station);
-	if (hostAU < 0) return err();
+	const [host] = findBody(station);
+	const asteroidAU = findAsteroidEntity(station)[0]?.asteroid.au;
+	if (!host && asteroidAU === undefined) return err();
 
 	let best: PlanetEntry | null = null;
 	let bestDistance = Number.POSITIVE_INFINITY;
@@ -772,7 +742,7 @@ export function getNearestColonyForShip(
 		const [body, bodyFound] = findBody(bodyName);
 		if (!bodyFound || !isPlanetEntry(body)) continue;
 		if (bodyName === station) return ok(body);
-		const dist = Math.abs(bodyDistanceAU(body) - hostAU);
+		const dist = colonySeparationKm(body, host, asteroidAU ?? 0);
 		if (dist < bestDistance) {
 			bestDistance = dist;
 			best = body;
@@ -1055,6 +1025,8 @@ export function addShipbuildProject(
 			engineDesign: state.engineDesigns.get(design.engineDesignId),
 		},
 		state.researchedTechs,
+		undefined,
+		state.frontier.findUnlocks,
 	);
 	if (issues.some((issue) => issue.severity === "block")) return null;
 	const specs = withDesignEngine(design);
@@ -1097,7 +1069,7 @@ function tickShipbuilding(
 		BASE_SHIPBUILD_BP_RATE * colony.installations.shipyard * qualities.shipbuilding * simDtDays;
 	const design = state.shipDesigns.get(project.designId);
 	if (!design) return;
-	const spend = spendMinerals(project, colony.stockpile.resources, bpGain);
+	const spend = spendColonyMinerals(colony, project, bpGain);
 	recordMineralWork(project, spend, bpGain, simDtDays);
 	if (!spend.complete) return;
 	const fuelKg =
@@ -1232,6 +1204,10 @@ function tickMining(colony: ColonyState, simDtDays: number, qualities: ColonyQua
 			BASE_MINING_RATE * count * deposit.accessibility * simDtDays,
 		);
 		deposit.mined += amount;
+		if (deposit.resourceId === "methane" && colony.bodyName !== state.homeworldBodyName) {
+			colony.localMethane =
+				Math.min(colony.localMethane ?? 0, colony.stockpile.resources.methane ?? 0) + amount;
+		}
 		addColonyStock(colony.bodyName, deposit.resourceId, amount);
 		recordFlow(colony, deposit.resourceId, amount / simDtDays);
 	}
@@ -1312,7 +1288,7 @@ function workIndustryJob(
 ): number {
 	let spent = 0;
 	while (project.quantityRemaining > 0) {
-		const spend = spendMinerals(project, colony.stockpile.resources, Math.max(0, budget - spent));
+		const spend = spendColonyMinerals(colony, project, Math.max(0, budget - spent));
 		spent += spend.bp;
 		if (!spend.complete || spent >= budget) {
 			recordMineralWork(project, { ...spend, bp: spent }, budget, days);
@@ -1367,14 +1343,21 @@ function recordMineralWork(
 	});
 }
 
+export function getLimitingMineral(
+	project: MineralProject,
+	resources: ColonyState["stockpile"]["resources"],
+	bpPerDay: number,
+): string | null {
+	return bpPerDay > 0 ? (planMineralSpend(project, resources, bpPerDay).limiting ?? null) : null;
+}
+
 export function getMineralBottleneck(
 	colony: ColonyState,
 	project: MineralProject,
 	bpPerDay: number,
 	resources = colony.stockpile.resources,
 ) {
-	if (bpPerDay <= 0) return null;
-	const { limiting } = planMineralSpend(project, resources, bpPerDay);
+	const limiting = getLimitingMineral(project, resources, bpPerDay);
 	if (!limiting) return null;
 	const sample = lastMineralWork.get(project);
 	const inflow = colony.flow?.[limiting] ?? 0;
@@ -1405,6 +1388,8 @@ export function getIndustryBottleneck(
 			);
 }
 
+export const COLONY_SUPPLY_WARNING_DAYS = 90;
+export const COLONY_STAFFING_WARNING_RATIO = 0.5;
 const WARNING_INTERVAL_DAYS = 30;
 const lastWarningDay = new Map<string, number>();
 
@@ -1420,7 +1405,10 @@ export function resetColonyWarningState(): void {
 }
 
 function checkColonyWarnings(colony: ColonyState, qualities: ColonyQualities): void {
-	if (qualities.staffingRatio < 0.5 && shouldWarn(`${colony.bodyName}:understaffed`)) {
+	if (
+		qualities.staffingRatio < COLONY_STAFFING_WARNING_RATIO &&
+		shouldWarn(`${colony.bodyName}:understaffed`)
+	) {
 		addCoalescedNotification(
 			"colony-understaffed",
 			`${colony.name}: severe understaffing (${Math.round(qualities.staffingRatio * 100)}%)`,
@@ -1483,7 +1471,7 @@ function checkColonyWarnings(colony: ColonyState, qualities: ColonyQualities): v
 		state.supplyMultiplier,
 		getColonyEnvironment(colony),
 	);
-	if (runway < 90 && shouldWarn(`${colony.bodyName}:low-supplies`))
+	if (runway < COLONY_SUPPLY_WARNING_DAYS && shouldWarn(`${colony.bodyName}:low-supplies`))
 		notifyLowColonySupplies(colony, Math.floor(runway));
 }
 
@@ -1512,7 +1500,10 @@ function settleMassDrivers(colonies: readonly ColonyState[], days: number): void
 	});
 	for (const { source, target, id, amount } of shipments) {
 		source.stockpile.resources[id] -= amount;
+		if (id === "methane" && source.localMethane !== undefined)
+			source.localMethane = Math.max(0, source.localMethane - amount);
 		addColonyStock(target.bodyName, id, amount);
+		if (source.bodyName !== state.homeworldBodyName) recordOffworldOreDelivery(target.bodyName);
 		recordFlow(source, id, -amount / days);
 		recordFlow(target, id, amount / days);
 	}
@@ -1560,7 +1551,8 @@ export function assembleFlatPack(colony: ColonyState, flatPackId: string): boole
 	return true;
 }
 
-const EARTH_FUEL_RESTOCK_PER_DAY = 1_000; // kg/day safety net during transition to refinery production
+export const HOMEWORLD_FUEL_FLOOR_KG = 50_000;
+const HOMEWORLD_FUEL_FLOOR_RATE = 1_000; // kg/day
 
 const BASE_REFINERY_RATE = 500; // kg fuel per refinery per day at quality 1.0
 const METHANE_TO_FUEL_RATIO = 200; // 1 unit methane → 200 kg fuel
@@ -1593,6 +1585,10 @@ function tickFuelRefinery(
 
 	colony.stockpile.resources.methane = methaneAvailable - methaneUsed;
 	colony.stockpile.fuelKg += actualFuel;
+	const local = Math.min(colony.localMethane ?? 0, methaneAvailable);
+	const localUsed = Math.min(local, methaneUsed);
+	if (colony.localMethane !== undefined) colony.localMethane = local - localUsed;
+	recordLocalRefining(colony, localUsed * METHANE_TO_FUEL_RATIO);
 }
 
 // Integrate the linear supply penalty over the part of a tick below 90 days of stock.
@@ -1610,16 +1606,27 @@ function meanTrainingSupplyPenalty(supplies: number, dailyDrain: number, days: n
 	return (ample + depleted * 0.5 + reduced * reducedPenalty) / days;
 }
 
+function restoreHomeworldFuelFloor(colony: ColonyState, days: number): void {
+	const { stockpile, installations } = colony;
+	if (
+		colony.bodyName !== state.homeworldBodyName ||
+		state.frontier.milestones?.["self-fueling"] !== undefined
+	)
+		return;
+	if (installations.fuelRefinery > 0 && (stockpile.resources.methane ?? 0) > 0) return;
+	const missing = Math.max(0, HOMEWORLD_FUEL_FLOOR_KG - stockpile.fuelKg);
+	stockpile.fuelKg += Math.min(missing, HOMEWORLD_FUEL_FLOOR_RATE * days);
+}
+
 function tickIndustryAndServices(colony: ColonyState, simDtDays: number): void {
-	// Safety net until refinery chains are established.
-	if (colony.bodyName === "Earth") colony.stockpile.fuelKg += EARTH_FUEL_RESTOCK_PER_DAY * simDtDays;
+	restoreHomeworldFuelFloor(colony, simDtDays);
 	const supplies = colony.stockpile.supplies;
 	const { net, deficit } = computeColonySupplies(
 		colony,
 		state.supplyMultiplier,
 		getColonyEnvironment(colony),
 	);
-	colony.stockpile.supplies = Math.max(0, supplies + net * simDtDays);
+	tickFieldExpedition(colony, simDtDays, net);
 	reviewGovernorPolicy(colony);
 	const qualities = computeColonyQualities(colony);
 	if (colony.installations.academy > 0) {

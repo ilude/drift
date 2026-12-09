@@ -6,6 +6,8 @@ import {
 	OUTPOST_CARGO_KG,
 	planDeployOutpost,
 	planHaulLoop,
+	planRescue,
+	planSalvage,
 } from "../core/cargo";
 import { canPlanOutpost } from "../core/colonies";
 import { PRODUCTION_DEFS } from "../core/colony-economy";
@@ -18,11 +20,13 @@ import {
 	setImmediateCommand,
 	toggleCommand,
 } from "../core/commands";
-import { findBody, listRouteBodyNames } from "../core/entities";
+import { findBody, findShip, listRouteBodyNames, listShips } from "../core/entities";
 import { getFleetDirective } from "../core/fleets";
 import { addNotification } from "../core/notifications";
+import { getDepartureWeatherHold } from "../core/site-profiles";
 import { state } from "../core/state";
-import { estimateShipLeg, resolveTransferBody } from "../core/transfers";
+import { estimateShipLeg, quoteWreckMission, resolveTransferBody } from "../core/transfers";
+import { type WreckState, wreckHasSurvivors, wrecksAt } from "../core/wrecks";
 import { RESOURCES } from "../data/resources";
 import { initiateTransfer } from "../rendering/rendering";
 import type {
@@ -34,7 +38,10 @@ import type {
 	ShipEntry,
 } from "../types";
 
+import { siteWeatherLines } from "./frontier-panel";
+
 const COMMAND_NAMES: Record<CommandType, string> = {
+	investigate: "Investigate",
 	"survey-nearest": "Survey nearest",
 	"transfer-to": "Transfer to",
 	refuel: "Refuel",
@@ -89,11 +96,15 @@ function transferOptionLabel(ship: ShipEntry, name: string): string {
 	if (name === (ship.stationTarget ?? ship.hostPlanetName)) return `${name} (here)`;
 	const target = resolveTransferBody(name);
 	const leg = target && estimateShipLeg(ship, target);
-	if (!leg) return `${name} (unreachable on current fuel)`;
+	const weather = siteWeatherLines(name);
+	const hold = getDepartureWeatherHold(ship, name);
+	if (hold) weather.push(hold);
+	const suffix = weather.length ? ` · ${weather.join(" · ")}` : "";
+	if (!leg) return `${name} (unreachable on current fuel)${suffix}`;
 	const { transferDays } = leg;
 	const time =
 		transferDays < 1 ? `${Math.round(transferDays * 24)}h` : `${transferDays.toFixed(1)}d`;
-	return `${name} (${time} · ${leg.accelG.toFixed(3)}g · ${Math.round(leg.totalFuelKg).toLocaleString()} kg fuel)`;
+	return `${name} (${time} · ${leg.accelG.toFixed(3)}g · ${Math.round(leg.totalFuelKg).toLocaleString()} kg fuel)${suffix}`;
 }
 
 function buildTransferBodyList(
@@ -118,7 +129,8 @@ function buildTransferBodyList(
 		item.addEventListener("click", () => {
 			const target = resolveTransferBody(name);
 			if (target && name !== (ship.stationTarget ?? ship.hostPlanetName)) {
-				if (getFleetDirective(ship)) setImmediateCommand(ship, "transfer-to", name);
+				if (getFleetDirective(ship) || getDepartureWeatherHold(ship, name))
+					setImmediateCommand(ship, "transfer-to", name);
 				else initiateTransfer(ship, target, true);
 			}
 			parentDropdown.remove();
@@ -496,6 +508,119 @@ function buildPresetList(ship: ShipEntry, container: HTMLElement): HTMLDivElemen
 	return list;
 }
 
+function pickWreckShip(wreck: WreckState, candidates: ShipEntry[], rescue: boolean) {
+	return candidates
+		.flatMap((ship) => {
+			const quote = quoteWreckMission(ship, wreck, rescue);
+			return quote ? [{ shipName: ship.data.name, days: quote.days }] : [];
+		})
+		.sort((a, b) => a.days - b.days || a.shipName.localeCompare(b.shipName))[0];
+}
+
+const wreckRefresh = new WeakMap<HTMLElement, { context: string; until: number }>();
+
+export function clearWreckCard(container: HTMLElement | null): void {
+	if (!container) return;
+	wreckRefresh.delete(container);
+	delete container.dataset.wreckKey;
+	container.classList.add("hidden");
+	container.replaceChildren();
+}
+
+function wreckPlanButton(
+	container: HTMLElement,
+	wreckId: string,
+	rescue: boolean,
+	choice?: ReturnType<typeof pickWreckShip>,
+): HTMLButtonElement {
+	const button = document.createElement("button");
+	button.type = "button";
+	button.className = "colony-btn";
+	const label = rescue ? "Plan Rescue" : "Plan Salvage";
+	button.textContent = choice
+		? `${label} · ${choice.shipName} (${choice.days ? `~${Math.ceil(choice.days)}d` : "on site"})`
+		: label;
+	button.title = choice
+		? "Fuel checked for both legs"
+		: "No eligible ship can arrive in time and return to port.";
+	button.disabled = !choice;
+	button.onclick = () => {
+		if (!choice) return;
+		const [ship] = findShip(choice.shipName);
+		const wreck = state.frontier.wrecks?.find(({ id }) => id === wreckId);
+		const quote = ship && wreck && quoteWreckMission(ship, wreck, rescue);
+		if (ship && wreck && quote) (rescue ? planRescue : planSalvage)(ship, wreck, quote.port);
+		wreckRefresh.delete(container);
+		state.renderNeeded = true;
+		window.dispatchEvent(new Event("wake-render"));
+	};
+	return button;
+}
+
+function wreckOrderRow(wreck: WreckState, ships: ShipEntry[]) {
+	return {
+		wreck,
+		rescue: pickWreckShip(wreck, ships, true),
+		salvage: pickWreckShip(wreck, ships, false),
+		remaining: wreckHasSurvivors(wreck)
+			? Math.ceil((wreck.rescueDeadlineDay ?? 0) - state.simTime.days)
+			: 0,
+		units: Math.ceil(Object.values(wreck.salvage).reduce((sum, quantity) => sum + quantity, 0)),
+	};
+}
+
+export function renderWreckOrders(
+	container: HTMLElement | null,
+	bodyName?: string,
+	ship?: ShipEntry,
+): void {
+	if (!container) return;
+	const wrecks = bodyName ? wrecksAt(bodyName) : ship ? (state.frontier.wrecks ?? []) : [];
+	const context = JSON.stringify([
+		bodyName,
+		ship?.id ?? ship?.data.name,
+		wrecks.map(({ id }) => id),
+	]);
+	const now = performance.now();
+	const last = wreckRefresh.get(container);
+	if (last?.context === context && now < last.until) return;
+	wreckRefresh.set(container, { context, until: now + 500 });
+	const ships = ship ? [ship] : wrecks.length ? listShips() : [];
+	const rows = wrecks.map((wreck) => wreckOrderRow(wreck, ships));
+	const key = JSON.stringify(
+		rows.map(({ wreck, rescue, salvage, remaining, units }) => [
+			wreck.id,
+			rescue?.shipName,
+			Math.ceil(rescue?.days ?? 0),
+			salvage?.shipName,
+			Math.ceil(salvage?.days ?? 0),
+			remaining,
+			units,
+			wreck.strandedPersonIds.length,
+		]),
+	);
+	if (container.dataset.wreckKey === key) return;
+	container.dataset.wreckKey = key;
+	container.classList.toggle("hidden", rows.length === 0);
+	container.replaceChildren();
+	for (const row of rows) appendWreckRow(container, row);
+}
+
+function appendWreckRow(
+	container: HTMLElement,
+	{ wreck, rescue, salvage, remaining, units }: ReturnType<typeof wreckOrderRow>,
+): void {
+	const heading = document.createElement("div");
+	heading.className = "colony-subheader";
+	heading.textContent = `${wreck.name} · ${wreck.bodyName}`;
+	const status = document.createElement("div");
+	status.className = "colony-project-meta";
+	status.textContent = `${units} salvage units${remaining ? ` · ${wreck.strandedPersonIds.length} stranded · ${remaining}d left` : ""}`;
+	container.append(heading, status);
+	if (remaining) container.append(wreckPlanButton(container, wreck.id, true, rescue));
+	if (units) container.append(wreckPlanButton(container, wreck.id, false, salvage));
+}
+
 // --- Mission Orders UI ---
 
 const MISSION_STEP_LABELS: Record<MissionStepType, string> = {
@@ -558,7 +683,7 @@ function buildMissionTransferPicker(
 		for (const name of transferDestinations(categoryType)) {
 			const item = document.createElement("div");
 			item.className = "cmd-preset-item";
-			item.textContent = name;
+			item.textContent = transferOptionLabel(ship, name);
 			item.addEventListener("click", () => {
 				ship.missionOrders.push({
 					id: missionStepId(),
@@ -597,7 +722,8 @@ function buildItemPicker(
 		? packs
 		: [
 				{ id: "*raw", label: "All raw minerals (*raw)" },
-				{ id: "supplies", label: "Colony supplies" },
+				...(stepType === "load-cargo" ? [{ id: "*salvage", label: "Wreck salvage" }] : []),
+				{ id: "supplies", label: "Colony supplies (0.2 kg/unit)" },
 				{ id: "fuel", label: "Fuel (kg)" },
 				...packs,
 				...RESOURCES.map((res) => ({ id: res.id, label: `${res.symbol} ${res.name}` })),
@@ -720,18 +846,16 @@ function frontierTargets(ship: ShipEntry) {
 		const [body] = findBody(name);
 		return body && !state.colonies.has(name) && canPlanOutpost(body);
 	});
-	const outposts = [...state.colonies.values()]
-		.filter((colony) => colony.population === 0)
-		.map((colony) => colony.bodyName);
-	return homes.length && (candidates.length || outposts.length)
-		? { homes, candidates, outposts }
+	const frontiers = [...state.colonies.keys()];
+	return homes.length && (candidates.length || frontiers.length > 1)
+		? { homes, candidates, frontiers }
 		: null;
 }
 
 function renderFrontierMacros(
 	ship: ShipEntry,
 	container: HTMLElement,
-	{ homes, candidates, outposts }: NonNullable<ReturnType<typeof frontierTargets>>,
+	{ homes, candidates, frontiers }: NonNullable<ReturnType<typeof frontierTargets>>,
 ) {
 	const row = document.createElement("div");
 	row.className = "colony-form";
@@ -741,11 +865,11 @@ function renderFrontierMacros(
 	row.append(home);
 	for (const [label, targets, plan] of [
 		["Deploy Outpost", candidates, planDeployOutpost],
-		["Haul Loop", outposts, planHaulLoop],
+		["Haul Loop", frontiers.length > 1 ? frontiers : [], planHaulLoop],
 	] as const) {
 		if (!targets.length) continue;
 		const destination = missionTargetPicker(
-			label === "Deploy Outpost" ? "Surveyed body" : "Mining outpost",
+			label === "Deploy Outpost" ? "Surveyed body" : "Mining site",
 			targets,
 		);
 		if (targets.length === 1) destination.value = targets[0];
@@ -888,6 +1012,7 @@ function renderMissionOrders(ship: ShipEntry, container: HTMLElement): void {
 	}
 	container.appendChild(section);
 	refreshMissionOrders(ship, container);
+	window.dispatchEvent(new Event("wake-render"));
 }
 
 function refreshMacros(ship: ShipEntry, container: HTMLElement, macros: HTMLElement): void {

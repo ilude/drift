@@ -8,7 +8,8 @@ import {
 	projectAutomatedMine,
 } from "../core/colonies";
 import { getShipHullCeiling } from "../core/commands";
-import { findShip, findStar } from "../core/entities";
+import { CRISES, getPendingCrisis } from "../core/crises";
+import { findAsteroidEntity, findBody, findShip, findStar } from "../core/entities";
 import { currentFleetOrder } from "../core/fleets";
 import {
 	assignCaptain,
@@ -25,13 +26,17 @@ import {
 	resolveAssignedCaptain,
 	shipUsesCrewMorale,
 } from "../core/ship-utils";
-import { getSiteProfile } from "../core/site-profiles";
+import { getDepartureWeatherHold, getSiteProfile } from "../core/site-profiles";
 import { MAX_CLICK_DIST, simTimeToDate, state } from "../core/state";
 import { getResourceDef } from "../data/resources";
 import { formatMass } from "../math/ship-design-calc";
 import { ENGINE_TYPES } from "../math/ship-physics";
 import { easeOutCubic } from "../math/visual";
-import { COMET_ORBIT_OPACITY, COMET_ORBIT_SELECTED_OPACITY } from "../rendering/rendering";
+import {
+	COMET_ORBIT_OPACITY,
+	COMET_ORBIT_SELECTED_OPACITY,
+	operationsOverlay,
+} from "../rendering/rendering";
 import { camera, controls, renderer, ZOOM_BASE } from "../rendering/scene";
 import type {
 	AsteroidBeltData,
@@ -43,18 +48,31 @@ import type {
 	ShipEntry,
 } from "../types";
 import { isCometEntry, isPlanetEntry, isShipEntry, isSurveyable } from "../types";
-import { refreshColonyInstitutions, renderColonyPanel } from "./colony-panel";
-import { refreshMissionOrders, renderCommandTree } from "./commands";
+import { clearOpeningCard, refreshColonyInstitutions, renderColonyPanel } from "./colony-panel";
+import {
+	clearWreckCard,
+	refreshMissionOrders,
+	renderCommandTree,
+	renderWreckOrders,
+} from "./commands";
 import { fleetOrderLabel, openFleetPanel } from "./fleet-panel";
+import {
+	clearFrontierCard,
+	renderFrontierCard,
+	renderWeather,
+	siteWeatherLines,
+} from "./frontier-panel";
 import { pushBodySelected } from "./resource-viewer";
 
 /** Format a ship's orbiting action as display text. */
 function formatOrbitingAction(action: import("../types").ShipAction): string {
 	switch (action.type) {
 		case "survey-nearest":
-			return action.startTime > 0
+			return action.duration > 0
 				? `Surveying ${action.target ?? "?"}`
 				: `En route to ${action.target ?? "?"}`;
+		case "investigate":
+			return `Investigating ${action.target ?? "anomaly"}`;
 		case "shore-leave":
 			return "Shore Leave";
 		case "overhaul":
@@ -140,7 +158,7 @@ export function formatShipDuration(entry: import("../types").ShipEntry): string 
 		return `${formatDays(remaining)} / ${formatDays(total)}`;
 	}
 	const action = entry.action;
-	if (action.startTime > 0 && action.duration > 0) {
+	if (action.duration > 0) {
 		const elapsed = action.progress * action.duration;
 		const remaining = Math.max(0, action.duration - elapsed);
 		return `${formatDays(remaining)} / ${formatDays(action.duration)}`;
@@ -471,12 +489,12 @@ function renderCaptainEffects(container: HTMLElement, labels: string[]): void {
 
 function describePassengers(ship: ShipEntry): string {
 	return (ship.passengers ?? [])
-		.map(({ personId, destinationBodyName }) => {
+		.map(({ personId, destinationBodyName, rescuedFrom }) => {
 			const person =
 				state.scientists.get(personId) ??
 				state.officers.get(personId) ??
 				state.administrators.get(personId);
-			return `${person?.name ?? personId} → ${destinationBodyName}`;
+			return `${person?.name ?? personId}${rescuedFrom ? " (survivor)" : ""} → ${destinationBodyName}`;
 		})
 		.join(" · ");
 }
@@ -563,7 +581,87 @@ function refreshShipFleet(ship: ShipEntry): void {
 	if (status && status.textContent !== text) status.textContent = text;
 }
 
+let decideCrisis: ((ship: ShipEntry, choice: "safe" | "push") => boolean) | undefined;
+
+export function setCrisisChoiceHandler(handler: typeof decideCrisis): void {
+	decideCrisis = handler;
+}
+
+function renderCrisis(ship?: ShipEntry): void {
+	const card = document.getElementById("info-crisis-card");
+	if (!card) return;
+	const crisis = ship && getPendingCrisis(ship);
+	const remaining = crisis ? Math.max(0, Math.ceil(crisis.expiresDay - state.simTime.days)) : 0;
+	const key = remaining && crisis ? `${crisis.seedKey}:${remaining}` : "";
+	if (card.dataset.crisisKey === key) return;
+	card.dataset.crisisKey = key;
+	card.classList.toggle("hidden", !key);
+	card.replaceChildren();
+	if (!crisis || !ship || !remaining) return;
+	const def = CRISES[crisis.id];
+	const { seedKey } = crisis;
+	const shipName = ship.data.name;
+	const heading = document.createElement("div");
+	heading.className = "colony-subheader";
+	heading.textContent = `${def.name} · ${remaining}d to decide`;
+	card.append(heading);
+	for (const choice of ["safe", "push"] as const) {
+		const button = document.createElement("button");
+		button.type = "button";
+		button.className = "colony-btn";
+		button.textContent =
+			choice === "safe" ? def.safe : `${def.push} (${Math.round(crisis.pushOdds * 100)}% odds)`;
+		button.onclick = () => {
+			const [liveShip] = findShip(shipName);
+			if (
+				!liveShip ||
+				getPendingCrisis(liveShip)?.seedKey !== seedKey ||
+				!decideCrisis?.(liveShip, choice)
+			)
+				return;
+			renderCrisis(liveShip);
+			state.renderNeeded = true;
+			window.dispatchEvent(new Event("wake-render"));
+		};
+		card.append(button);
+	}
+}
+
+function renderShipFrontier(ship: ShipEntry): void {
+	const orbit = ship.stationTarget ?? ship.hostPlanetName;
+	const location = ship.shipState === "orbiting" ? orbit : undefined;
+	renderFrontierCard(document.getElementById("info-frontier-card"), location, ship);
+	renderCrisis(ship);
+	const wreckCard = document.getElementById("info-wreck-card");
+	if (ship.status) renderWreckOrders(wreckCard, orbit);
+	else renderWreckOrders(wreckCard, undefined, ship);
+	renderShipWeather(ship, location);
+}
+
+function renderShipWeather(ship: ShipEntry, location: string | undefined): void {
+	const weather = document.getElementById("info-ship-weather");
+	if (!weather) return;
+	const order = ship.immediateCommand;
+	const mission = ship.missionOrders[ship.missionOrderIndex];
+	const fleet = getShipFleet(ship);
+	const fleetOrder = fleet && currentFleetOrder(fleet);
+	const destination =
+		(order?.command === "transfer-to" ? order.target : undefined) ??
+		(mission?.type === "transfer-to" ? mission.target : undefined) ??
+		(fleetOrder && "target" in fleetOrder ? fleetOrder.target : undefined);
+	const lines = location ? siteWeatherLines(location) : [];
+	if (location && destination && destination !== location) {
+		lines.push(...siteWeatherLines(destination).map((line) => `${destination}: ${line}`));
+		const hold = getDepartureWeatherHold(ship, destination);
+		if (hold) lines.push(hold);
+	}
+	if (ship.radiationDoseDays)
+		lines.push(`Radiation exposure: ${ship.radiationDoseDays.toFixed(1)} dose-days`);
+	renderWeather(weather, lines);
+}
+
 function showShipPanel(entry: ShipEntry): void {
+	renderShipFrontier(entry);
 	refreshCaptainRow(entry, true);
 	refreshShipFleet(entry);
 	const fleetButton = document.getElementById("info-fleet-open");
@@ -683,7 +781,10 @@ function buildDepositRow(deposit: ResourceDeposit): HTMLElement | null {
 	return row;
 }
 
+let displayedSurvey: import("../types").SurveyState | undefined;
+
 function updateResourcePanel(entry: BodyEntry): void {
+	displayedSurvey = isSurveyable(entry) ? entry.survey : undefined;
 	const resourcesSection = document.getElementById("info-resources-section");
 	if (!isSurveyable(entry)) {
 		resourcesSection?.classList.add("hidden");
@@ -758,7 +859,11 @@ function renderSiteProfile(entry: BodyEntry | null): void {
 	}
 	section.classList.remove("hidden");
 	const site = getSiteProfile(entry);
-	if (lastRenderedSite === site && section.childElementCount > 0) return;
+	const weatherLines = siteWeatherLines(entry.data.name);
+	if (lastRenderedSite === site && section.childElementCount > 0) {
+		renderWeather(section.querySelector(".site-weather"), weatherLines);
+		return;
+	}
 	lastRenderedSite = site;
 	const heading = document.createElement("div");
 	heading.className = "colony-subheader";
@@ -778,11 +883,36 @@ function renderSiteProfile(entry: BodyEntry | null): void {
 		summary,
 		`S ${site.insolation.toFixed(2)} · g ${site.surfaceGravityG.toFixed(2)} · v_esc ${site.escapeVelocityKmS.toFixed(2)} km/s · T_eq ${Math.round(site.equilibriumTempK)} K`,
 	);
-	section.replaceChildren(heading, ...lines, details);
+	const weather = document.createElement("div");
+	weather.className = "site-weather";
+	renderWeather(weather, weatherLines);
+	section.replaceChildren(heading, ...lines, weather, details);
+}
+
+let wreckAsteroid: string | undefined;
+
+export function clearSelectionCards(): void {
+	wreckAsteroid = undefined;
+	const crisis = document.getElementById("info-crisis-card");
+	if (crisis) {
+		delete crisis.dataset.crisisKey;
+		crisis.classList.add("hidden");
+		crisis.replaceChildren();
+	}
+	clearWreckCard(document.getElementById("info-wreck-card"));
+	clearFrontierCard(document.getElementById("info-frontier-card"));
+	clearFrontierCard(document.getElementById("colony-frontier-card"));
+	clearOpeningCard();
 }
 
 export function selectBody(entry: BodyEntry): void {
+	if (state.selectedBody !== entry) {
+		const panel = document.getElementById("info-panel");
+		if (panel) panel.scrollTop = 0;
+	}
+	clearOpeningCard();
 	deselectCurrentBody();
+	wreckAsteroid = undefined;
 
 	state.selectedBody = entry;
 	pushBodySelected(entry.data.name);
@@ -799,9 +929,16 @@ export function selectBody(entry: BodyEntry): void {
 		document.getElementById("info-colony-section")?.classList.add("hidden");
 	} else {
 		hideShipPanel();
+		renderCrisis();
+		renderWreckOrders(document.getElementById("info-wreck-card"), entry.data.name);
+		renderWeather(document.getElementById("info-ship-weather"), []);
+		renderFrontierCard(
+			document.getElementById("info-frontier-card"),
+			state.colonies.has(entry.data.name) ? undefined : entry.data.name,
+		);
 		updateResourcePanel(entry);
 		if (isPlanetEntry(entry)) {
-			renderColonyPanel(entry);
+			renderColonyPanel(entry, selectBody);
 		}
 	}
 }
@@ -820,9 +957,16 @@ export function selectAsteroid(hit: {
 	});
 
 	hideShipPanel();
+	renderWeather(document.getElementById("info-ship-weather"), []);
+	renderFrontierCard(document.getElementById("info-frontier-card"));
 	renderSiteProfile(null);
+	clearOpeningCard();
 	document.getElementById("info-colony-section")?.classList.add("hidden");
+	document.getElementById("info-resources-section")?.classList.add("hidden");
 	const { belt, asteroid } = hit;
+	wreckAsteroid = asteroid.designation;
+	renderCrisis();
+	renderWreckOrders(document.getElementById("info-wreck-card"), asteroid.designation);
 	const panel: HTMLElement | null = document.getElementById("info-panel");
 	panel?.classList.remove("hidden");
 	const titleEl = document.getElementById("info-title");
@@ -833,6 +977,7 @@ export function selectAsteroid(hit: {
 	if (typeEl) {
 		typeEl.textContent = `Asteroid (${belt.name})`;
 	}
+	window.dispatchEvent(new Event("wake-render"));
 }
 
 export function updateFollow(dt = 0.033): void {
@@ -880,6 +1025,7 @@ function crewAwayText(entry: ShipEntry): string {
 }
 
 function updateShipStatus(entry: ShipEntry): void {
+	renderShipFrontier(entry);
 	const commandTree = document.getElementById("command-tree-container");
 	if (commandTree) refreshMissionOrders(entry, commandTree);
 	refreshCaptainRow(entry);
@@ -911,27 +1057,65 @@ function updateShipStatus(entry: ShipEntry): void {
 	}
 }
 
+function updateSelectedSite(entry: import("../types").PlanetEntry): void {
+	renderSiteProfile(entry);
+	const colony = state.colonies.get(entry.data.name);
+	renderFrontierCard(
+		document.getElementById("info-frontier-card"),
+		colony ? undefined : entry.data.name,
+	);
+	if (isSurveyable(entry) && displayedSurvey !== entry.survey) updateResourcePanel(entry);
+	const panel = document.getElementById("info-colony-section");
+	if (
+		colony &&
+		(panel?.classList.contains("hidden") || panel?.dataset.staffed !== String(colony.population > 0))
+	) {
+		updateResourcePanel(entry);
+		renderColonyPanel(entry, selectBody);
+	} else if (colony) refreshColonyInstitutions(colony);
+}
+
 export function updateSelectedBody(): void {
-	if (!state.selectedBody) return;
-	if (isShipEntry(state.selectedBody)) {
-		updateShipStatus(state.selectedBody);
-	} else if (isPlanetEntry(state.selectedBody)) {
-		renderSiteProfile(state.selectedBody);
-		const colony = state.colonies.get(state.selectedBody.data.name);
-		const panel = document.getElementById("info-colony-section");
-		if (
-			colony &&
-			(panel?.classList.contains("hidden") || panel?.dataset.staffed !== String(colony.population > 0))
-		) {
-			updateResourcePanel(state.selectedBody);
-			renderColonyPanel(state.selectedBody);
-		} else if (colony) refreshColonyInstitutions(colony);
+	const entry = state.selectedBody;
+	if (
+		!entry &&
+		(!wreckAsteroid || document.getElementById("info-panel")?.classList.contains("hidden"))
+	)
+		return;
+	if (entry && isShipEntry(entry)) {
+		updateShipStatus(entry);
+		return;
 	}
+	renderWreckOrders(document.getElementById("info-wreck-card"), entry?.data.name ?? wreckAsteroid);
+	if (entry && isPlanetEntry(entry)) updateSelectedSite(entry);
+}
+
+export function selectOperationContact(name: string): boolean {
+	const [body] = findBody(name);
+	if (body) {
+		selectBody(body);
+		return true;
+	}
+	const [hit] = findAsteroidEntity(name);
+	if (!hit) return false;
+	selectAsteroid({
+		belt: hit.beltEntry.belt,
+		asteroid: hit.asteroid,
+		index: hit.asteroid.beltIndex ?? 0,
+	});
+	return true;
 }
 
 function onCanvasClick(event: MouseEvent): void {
 	const mx: number = event.clientX;
 	const my: number = event.clientY;
+	const ping = operationsOverlay?.hitTest(
+		mx,
+		my,
+		camera,
+		renderer.domElement.getBoundingClientRect(),
+	);
+	if (ping && selectOperationContact(ping)) return;
 
 	let closest: BodyEntry | null = null;
 	let closestDist: number = Infinity;
@@ -997,7 +1181,10 @@ export function setupClickHandlers(): void {
 	});
 
 	const infoPanel = document.getElementById("info-panel");
-	if (infoPanel) attachPanelDrag(infoPanel);
+	if (infoPanel)
+		attachPanelDrag(infoPanel, (_, top) =>
+			infoPanel.style.setProperty("--selection-top", `${top}px`),
+		);
 
 	document.getElementById("info-pin-btn")?.addEventListener("click", () => {
 		if (state.selectedBody && isShipEntry(state.selectedBody)) {
@@ -1016,6 +1203,7 @@ export function setupClickHandlers(): void {
 	const closeBtn = document.getElementById("info-close");
 	if (closeBtn) {
 		closeBtn.addEventListener("click", () => {
+			wreckAsteroid = undefined;
 			const infoPanel = document.getElementById("info-panel");
 			if (infoPanel) {
 				infoPanel.classList.add("hidden");
@@ -1028,6 +1216,7 @@ export function setupClickHandlers(): void {
 				}
 				state.selectedBody = null;
 			}
+			window.dispatchEvent(new Event("wake-render"));
 		});
 	}
 }

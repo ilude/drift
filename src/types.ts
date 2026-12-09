@@ -52,6 +52,7 @@ export interface Surveyable {
 
 export interface MoonData {
 	name: string;
+	/** Visual orbit scale. Physical semimajor axis is derived from period and mass. */
 	distance: number;
 	e: number;
 	period: number;
@@ -147,6 +148,7 @@ export interface LostShipRecord {
 
 export type CommandType =
 	| "survey-nearest"
+	| "investigate"
 	| "transfer-to"
 	| "refuel"
 	| "refuel-ship"
@@ -189,6 +191,8 @@ export interface FleetState {
 }
 
 export interface MissionStep {
+	wreckId?: string;
+	rescueReturn?: boolean;
 	id: string;
 	type: MissionStepType;
 	target?: string;
@@ -225,6 +229,7 @@ export interface CommandResult {
 	action:
 		| "transfer"
 		| "survey"
+		| "investigate"
 		| "refuel"
 		| "refuel-ship"
 		| "overhaul"
@@ -234,6 +239,7 @@ export interface CommandResult {
 		| "unload-cargo"
 		| "idle";
 	target?: string;
+	holdReason?: "solar-flare";
 }
 
 // --- Ship intent types ---
@@ -257,9 +263,7 @@ export interface SurveyPlan {
 
 export interface SurveyCandidate {
 	name: string;
-	distSq: number;
-	x: number;
-	z: number;
+	position: Vector3Like;
 }
 
 // --- Ship sub-interfaces ---
@@ -270,6 +274,7 @@ export interface ShipCrew {
 	lastShoreLeave: number;
 	leadershipDaysSaved?: number;
 	hibernationDaysSaved?: number;
+	radiationMoraleUntilDay?: number;
 	deploymentLimit: number;
 }
 
@@ -341,6 +346,7 @@ export interface ColonyShipbuildProject extends MineralProject {
 }
 
 export interface ColonyState {
+	localMethane?: number;
 	bodyName: string;
 	name: string;
 	population: number;
@@ -428,6 +434,7 @@ export interface PersonnelState {
 	history: { day: number; text: string }[];
 	serviceRecord?: { day: number; event: string; shipName?: string }[];
 	deceased?: boolean;
+	stranded?: boolean;
 }
 
 export interface ScientistState extends PersonnelState {
@@ -451,6 +458,7 @@ export interface OfficerSkills {
 }
 
 export interface OfficerState extends PersonnelState, Commander {
+	groundedUntilDay?: number;
 	rank: "lieutenant" | "captain" | "commodore";
 	skills: OfficerSkills;
 	assignment:
@@ -466,6 +474,7 @@ export interface AdministratorState extends PersonnelState {
 }
 
 export interface PersonnelPassenger {
+	rescuedFrom?: string;
 	personId: string;
 	destinationBodyName: string;
 }
@@ -499,6 +508,7 @@ export interface ShipAction {
 	commandId: string | null;
 	target?: string;
 	surveyLevel?: number;
+	stalledUntilDay?: number;
 	startTime: number;
 	duration: number;
 	progress: number;
@@ -507,6 +517,7 @@ export interface ShipAction {
 // --- Notification types ---
 
 export type NotificationType =
+	| "crisis"
 	| "info"
 	| "survey-complete"
 	| "low-fuel"
@@ -579,6 +590,8 @@ interface BaseEntry {
 	angle: number;
 	speed: number;
 	parentMesh: THREE.Mesh | null;
+	/** Physical orbit reference; parentMesh is only for rendering. */
+	orbitalParent?: PlanetEntry;
 	moons: BodyEntry[];
 	isMoon: boolean;
 	screenSize: number;
@@ -616,6 +629,10 @@ export interface ShipEntry extends BaseEntry {
 	fuelCapacityKg: number;
 	// Ship state machine
 	shipState: ShipState;
+	radiationDoseDays?: number;
+	radiationCrisisCount?: number;
+	lastCrisisDay?: number;
+	interruptedScan?: InterruptedScan;
 	status?: ShipStatus;
 	burnMode: BurnMode;
 	transferAccelG?: number;
@@ -625,6 +642,12 @@ export interface ShipEntry extends BaseEntry {
 	transferTarget: string | null;
 	transferOrigin?: string;
 	transferStartTime: number;
+	physicalStartTime?: number;
+	physicalDurationDays?: number;
+	physicalOriginBodyName?: string;
+	transferArrivalNotBeforeDay?: number;
+	visualStartTime?: number;
+	visualDurationDays?: number;
 	transferTimeDays: number;
 	// Original transfer timing (not reset by re-spline, used for UI display)
 	transferDisplayStart: number;
@@ -672,6 +695,7 @@ export interface ShipEntry extends BaseEntry {
 	designId: string | null;
 	// Cargo logistics
 	cargoHold: Record<string, number>;
+	offworldOre?: Record<string, number>;
 	missionOrders: MissionStep[];
 	missionOrderIndex: number;
 	missionTransferStepId?: string | null;
@@ -800,6 +824,7 @@ export interface AsteroidBeltData {
 
 export interface AsteroidInfo extends Surveyable {
 	designation: string;
+	epochAngle?: number;
 	au: number;
 	period: number;
 	diameter: number;
@@ -877,9 +902,51 @@ export interface NotificationPauseConfig {
 	"fleet-diverted": boolean;
 	"scientist-graduated": boolean;
 	"personnel-graduated": boolean;
+	crisis: boolean;
+}
+
+export type AnomalyId =
+	| "sealed-lava-tube"
+	| "cryovolcanic-plume"
+	| "anomalous-gravimetry"
+	| "silent-beacon"
+	| "magnetospheric-ribbon"
+	| "sunward-vent-field";
+
+export type FindUnlock = "sensor-ribbon" | "flare-almanac" | `sheltered:${string}`;
+
+export interface AnomalyState {
+	id: AnomalyId;
+	bodyName: string;
+	status: "hidden" | "signature" | "discovered" | "expedition" | "resolved";
+	/** Field expedition progress in nominal workdays. Orbital progress lives on ShipAction. */
+	progress: number;
+	scientistId?: string;
+	resolvedDay?: number;
+	result?: string;
+}
+
+export interface InterruptedScan {
+	type: "survey-nearest" | "investigate";
+	target: string;
+	surveyLevel?: number;
+	progress: number;
+}
+
+export type CharterMilestone = "first-foothold" | "self-fueling" | "gate-metals" | "charted-system";
+
+export interface FrontierState {
+	anomalies?: AnomalyState[];
+	wrecks?: import("./core/wrecks").WreckState[];
+	pendingCrises?: import("./core/crises").PendingCrisis[];
+	lastSystemCrisisDay?: number;
+	milestones?: Partial<Record<CharterMilestone, number>>;
+	findUnlocks?: FindUnlock[];
+	beaconWreckBodyName?: string;
 }
 
 export interface AppState {
+	isSandboxDemo?: boolean;
 	bodyMeshes: BodyEntry[];
 	asteroidBelts: AsteroidBeltEntry[];
 	selectedBody: BodyEntry | null;
@@ -888,6 +955,8 @@ export interface AppState {
 	timeSpeed: number;
 	backgroundSim: boolean;
 	currentSystemKey: string;
+	homeworldBodyName: string;
+	frontier: FrontierState;
 	systemLuminosity: number;
 	discoveredSystems: Map<string, DiscoveredSystem>;
 	masterRng: (() => number) | null;
@@ -938,6 +1007,8 @@ export interface AppState {
 
 export interface SystemData {
 	name: string;
+	homeworldBodyName: string;
+	frontierSeams?: Readonly<Record<string, ResourceDeposit>>;
 	luminosity: number;
 	bodies: BodyData[];
 	comets: CometData[];
@@ -979,6 +1050,10 @@ export interface SavedShipData {
 	distance?: number;
 	position?: Vector3Like;
 	action?: ShipAction;
+	radiationDoseDays?: number;
+	radiationCrisisCount?: number;
+	lastCrisisDay?: number;
+	interruptedScan?: InterruptedScan;
 	immediateCommand?: CommandEntry | null;
 	stationTarget?: string | null;
 	transferDisplayStart?: number;
@@ -1007,10 +1082,17 @@ export interface SavedShipData {
 	transferTarget?: string;
 	transferOrigin?: string;
 	transferStartTime?: number;
+	physicalStartTime?: number;
+	physicalDurationDays?: number;
+	physicalOriginBodyName?: string;
+	transferArrivalNotBeforeDay?: number;
+	visualStartTime?: number;
+	visualDurationDays?: number;
 	transferTimeDays?: number;
 	transferFuelTotal?: number;
 	// Cargo logistics
 	cargoHold?: Record<string, number>;
+	offworldOre?: Record<string, number>;
 	missionOrders?: MissionStep[];
 	missionOrderIndex?: number;
 	// Hermite spline knots
@@ -1036,6 +1118,8 @@ export interface SavedStateData {
 	randomClickCount: number;
 	discoveredSystems: Array<{ key: string; name: string; seed: number; luminosity?: number }>;
 	ships: SavedShipData[];
+	homeworldBodyName?: string;
+	frontier?: FrontierState;
 	personnelRngDraws?: number;
 	colonies?: ColonyState[];
 	scientists?: ScientistState[];

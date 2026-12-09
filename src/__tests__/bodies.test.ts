@@ -10,7 +10,8 @@ vi.mock("../rendering/scene", () => ({
 	cometGroup: { add: vi.fn() },
 }));
 
-import { isInKirkwoodGap, nameHash, orbitSegmentCount } from "../rendering/bodies";
+import { nameHash } from "../core/utils";
+import { isInKirkwoodGap, orbitSegmentCount } from "../rendering/bodies";
 
 describe("nameHash", () => {
 	it("is deterministic -- same input returns same value", () => {

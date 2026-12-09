@@ -584,8 +584,9 @@ describe("factory production", () => {
 		addColonyStock("Earth", "aluminum", 5_000);
 		addProductionProject(colony, "flat-mine", 1, 100);
 		colony.productionProjects[0].paused = true;
+		const stockBefore = colony.stockpile.flatPacked["flat-mine"];
 		for (let i = 0; i < 20; i++) tickColony(colony, 1);
-		expect(colony.stockpile.flatPacked["flat-mine"] ?? 0).toBe(0);
+		expect(colony.stockpile.flatPacked["flat-mine"]).toBe(stockBefore);
 	});
 });
 
@@ -1250,26 +1251,26 @@ describe("Wave A1 macro economy", () => {
 		expect(run(["Gamma", "Beta", "Alpha"])).toEqual(forward);
 	});
 
-	it("starts Earth with 100 days of strategic supplies and recovers on two Hydroponics builds", () => {
+	it("starts Earth with about 240 days of supplies and stabilizes on a second Hydroponics build", () => {
 		const [earth] = getColony("Earth");
 		if (!earth) throw new Error("Earth fixture missing");
-		expect(computeColonySupplies(earth, 1)).toEqual({
+		expect(computeColonySupplies(earth, 1, { isHomeworld: true })).toEqual({
 			consumption: 1025,
-			production: 0,
-			net: -1025,
-			deficit: 1025,
-			runway: 100,
+			production: 600,
+			net: -425,
+			deficit: 425,
+			runway: 102_500 / 425,
 		});
-		expect(addConstructionProject("Earth", "hydroponics", 2, 100)).toBeNull();
+		expect(addConstructionProject("Earth", "hydroponics", 1, 100)).toBeNull();
 		expect(addProductionProject(earth, "flat-hydroponics", 1, 100)).toBeNull();
 		state.researchedTechs.add("basic-hydroponics");
-		expect(addConstructionProject("Earth", "hydroponics", 2, 100)).not.toBeNull();
+		expect(addConstructionProject("Earth", "hydroponics", 1, 100)).not.toBeNull();
 		for (let day = 0; day < 20; day++) tickColonies(1);
 		expect(earth.installations.hydroponics).toBe(2);
 		earth.stockpile.supplies = 0;
 		tickColonies(1);
 		expect(earth.stockpile.supplies).toBe(175);
-		expect(computeColonySupplies(earth, 1)).toMatchObject({
+		expect(computeColonySupplies(earth, 1, { isHomeworld: true })).toMatchObject({
 			production: 1200,
 			net: 175,
 			runway: Infinity,

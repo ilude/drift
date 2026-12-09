@@ -66,6 +66,8 @@ export function computeSiteProfile(
 	starLuminosity: number,
 	researchedTechs?: ReadonlySet<string>,
 	hasHeavyShielding = false,
+	isHomeworld = false,
+	sheltered = false,
 ) {
 	const luminosity = Math.max(0, starLuminosity);
 	const orbit = (parentBody ?? body).distance;
@@ -78,18 +80,24 @@ export function computeSiteProfile(
 	const densityGcm3 = body.mass / ((4 / 3) * Math.PI * radiusM ** 3) / 1000;
 	const solar = solarBand(insolation);
 	const well = wellBand(escapeVelocityKmS);
-	const thermal = thermalBand(body, insolation, equilibriumTempK);
+	const thermal = isHomeworld ? "Temperate" : thermalBand(body, insolation, equilibriumTempK);
 	const heavyGravity = surfaceGravityG > 1.3;
 	const denseCore = densityGcm3 > 5;
 	const radiationBelt = isInRadiationBelt(body, parentBody);
 	const bands = { solar, well, thermal, heavyGravity, denseCore, radiationBelt };
+	// Established homeworld infrastructure performs at the same baseline as Earth.
+	const industrialBands = isHomeworld
+		? ({ ...bands, solar: "Normal", well: "Deep", heavyGravity: false } as const)
+		: bands;
 	const multipliers = siteMultipliers(
-		bands,
-		body.name === "Earth",
+		industrialBands,
+		isHomeworld || sheltered,
 		researchedTechs,
 		hasHeavyShielding,
 	);
 	return {
+		distanceAU: orbit,
+		sheltered,
 		insolation,
 		equilibriumTempK,
 		surfaceGravityG,
@@ -98,13 +106,13 @@ export function computeSiteProfile(
 		snowLineAU: 2.7 * Math.sqrt(luminosity),
 		...bands,
 		multipliers,
-		tags: siteTags(body.name, bands, multipliers),
+		tags: siteTags(industrialBands, multipliers, isHomeworld, sheltered),
 	};
 }
 
 function siteMultipliers(
 	{ solar, well, thermal, heavyGravity, denseCore, radiationBelt }: SiteBands,
-	isEarth: boolean,
+	waiveHabitabilityPenalties: boolean,
 	researchedTechs: ReadonlySet<string> | undefined,
 	hasHeavyShielding: boolean,
 ) {
@@ -122,7 +130,7 @@ function siteMultipliers(
 		shipyard: clampSiteMultiplier(LIFT[well] * (heavyGravity ? 0.75 : 1)),
 		massDriver: clampSiteMultiplier(LAUNCH[well] * (heavyGravity ? 0.5 : 1)),
 		habitability: clampSiteMultiplier(
-			isEarth ? 1 : (microGravity ? 0.8 : 1) * (radiationBelt ? 0.7 : 1),
+			waiveHabitabilityPenalties ? 1 : (microGravity ? 0.8 : 1) * (radiationBelt ? 0.7 : 1),
 		),
 		supplyUpkeep: clampSiteMultiplier(1 + (UPKEEP[thermal] - 1) * closedCycle),
 		constructionBp: clampSiteMultiplier(BUILD[thermal]),
@@ -188,29 +196,40 @@ function gravityTag(
 	};
 }
 
-function siteTags(name: string, bands: SiteBands, m: SiteMultipliers): Tag[] {
+function siteTags(
+	bands: SiteBands,
+	m: SiteMultipliers,
+	isHomeworld: boolean,
+	sheltered: boolean,
+): Tag[] {
 	const { solar, thermal, denseCore, radiationBelt } = bands;
-	const tags: RankedTag[] =
-		name === "Earth" ? [TEMPERATE, DEEP, DENSE] : [thermalTag(thermal, m), gravityTag(bands, m)];
-	if (name !== "Earth") {
-		if (denseCore) tags.push(DENSE);
-		if (radiationBelt)
-			tags.push({
-				impact: 0.65,
-				label: "Radiation Belt",
-				effect: "Lower habitability; unshielded ships recover morale half as fast.",
-			});
-		if (solar !== "Normal")
-			tags.push({
-				impact: Math.abs(m.industry - 1),
-				label: solar,
-				effect:
-					m.industry === 1
-						? "Fusion offsets weak sunlight."
-						: `${m.industry < 1 ? "−" : "+"}${percent(m.industry)} industry and refining.`,
-			});
-		tags.sort((a, b) => b.impact - a.impact);
-	}
+	const tags: RankedTag[] = [thermalTag(thermal, m), gravityTag(bands, m)];
+	if (sheltered)
+		tags.push({
+			impact: 2,
+			label: "Sheltered",
+			effect:
+				"Waives microgravity and radiation habitability penalties; protects docked ships and fieldwork from flares.",
+		});
+	if (denseCore) tags.push(DENSE);
+	if (radiationBelt)
+		tags.push({
+			impact: 0.65,
+			label: "Radiation Belt",
+			effect: sheltered
+				? "Unshielded ships recover morale half as fast."
+				: "Lower habitability; unshielded ships recover morale half as fast.",
+		});
+	if (solar !== "Normal")
+		tags.push({
+			impact: Math.abs(m.industry - 1),
+			label: solar,
+			effect:
+				m.industry === 1
+					? "Fusion offsets weak sunlight."
+					: `${m.industry < 1 ? "−" : "+"}${percent(m.industry)} industry and refining.`,
+		});
+	if (!isHomeworld) tags.sort((a, b) => b.impact - a.impact);
 	return tags.slice(0, 3).map(({ label, effect }) => ({ label, effect }));
 }
 

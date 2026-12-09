@@ -1,5 +1,6 @@
 import "./style.css";
 import * as THREE from "three";
+import { initializeHomeworld } from "./core/bootstrap";
 import { completeMissionTransfer, getMissionTransferTarget, tickMissionOrders } from "./core/cargo";
 import {
 	colonyOffersService,
@@ -37,11 +38,10 @@ import {
 	tickShipSimulation,
 	tickTankerTransfer,
 } from "./core/commands";
-import { createEngineDesign, createShipDesign } from "./core/designs";
+import { chooseCrisis, resumeInterruptedScan } from "./core/crises";
 import {
 	findAsteroidEntity,
 	findBody,
-	findByMesh,
 	findShip,
 	findStar,
 	rebuildEntityMaps,
@@ -58,6 +58,15 @@ import {
 	suspendFleetShip,
 	tickFleets,
 } from "./core/fleets";
+import {
+	advanceScanAction,
+	applySurfaceSurvey,
+	completeInvestigation,
+	discoverAnomaly,
+	initializeFrontier,
+	startInvestigation,
+	tickCharterMilestones,
+} from "./core/frontier";
 import { GameClock } from "./core/game-clock";
 import { invalidateIntentsCache, publishIntent } from "./core/intents";
 import {
@@ -65,6 +74,7 @@ import {
 	addNotification,
 	clearNotifications,
 } from "./core/notifications";
+import { readOperationsMap } from "./core/operations-map";
 import { updateCaptainLocation } from "./core/personnel";
 import {
 	EARTH_MASS_KG,
@@ -72,29 +82,39 @@ import {
 	resolveShipSensorLevel,
 	shipUsesCrewMorale,
 } from "./core/ship-utils";
+import { getDepartureWeatherHold, getSystemSeed } from "./core/site-profiles";
 import {
 	gameLog,
 	gameWarn,
 	MASTER_SEED,
+	needsLegacyStartBackfill,
 	restoreColonyState,
 	restoreSurveyState,
 	state,
 } from "./core/state";
 import { advanceSurveyPlan, clearSurveyPlan } from "./core/survey-planner";
-import { estimateShipRoundTrip, resolveTransferBody, setTransferHooks } from "./core/transfers";
+import {
+	estimateShipRoundTrip,
+	isShipTransferDue,
+	resolveTransferBody,
+	setTransferHooks,
+} from "./core/transfers";
 import { seededRandom } from "./core/utils";
+import { decayWreckSalvage, settleWrecks } from "./core/wrecks";
 import { hasEmpireEffect } from "./data/research";
-import { generateDeposits, generateEarthDeposits } from "./data/resources";
-import { STARTER_ENGINE, STARTER_HULLS } from "./data/ship-designs";
+import { generateDeposits } from "./data/resources";
 import { getSolSystem } from "./data/sol-data";
 import { generateSystem } from "./data/system-generator";
-import { distanceKmBetween, isTransferComplete } from "./math/transfer";
+import { distanceKmBetween } from "./math/transfer";
 import { SURVEYED_ASTEROID_COLOR } from "./rendering/bodies";
+import { placeFleetDemo } from "./rendering/fleet-demo";
 import {
 	createAsteroidBelts,
 	createBodies,
 	createComets,
-	createShip,
+	createOperationsOverlay,
+	disposeOperationsOverlay,
+	operationsOverlay,
 	sharedResources,
 	updateAsteroids,
 	updatePositions,
@@ -113,7 +133,6 @@ import {
 import type {
 	BodyEntry,
 	CommandResult,
-	CommandTree,
 	PlanetEntry,
 	SavedStateData,
 	ShipEntry,
@@ -122,7 +141,9 @@ import type {
 import { isCometEntry, isShipEntry, isSurveyable, type Surveyable } from "./types";
 import { pushResourceUpdate } from "./ui/resource-viewer";
 import {
+	clearSelectionCards,
 	selectBody,
+	setCrisisChoiceHandler,
 	setupClickHandlers,
 	updateAllPinnedPanels,
 	updateFlyTo,
@@ -133,6 +154,8 @@ import type { PerfTimings } from "./ui/ui";
 import {
 	buildBodyList,
 	initSurveyCounts,
+	refreshColonyBottleneckBadges,
+	refreshContactBadges,
 	setupUI,
 	updateHUD,
 	updateLabels,
@@ -158,130 +181,19 @@ state.discoveredSystems.set("sol", {
 	systemData: sol,
 });
 
-// Always start fresh — manual save via header menu
-state.BODIES = sol.bodies;
-state.systemLuminosity = sol.luminosity;
-state.COMETS = sol.comets;
-state.ASTEROID_BELTS = sol.asteroidBelts;
-
-createBodies();
-createComets();
-// Initial position tick so all bodies are placed before ship creation
-updatePositions(1e-10, 300);
-function seedDefaultDesigns(): void {
-	const engine = createEngineDesign(STARTER_ENGINE);
-	if (!engine.ok) return;
-	for (const hull of STARTER_HULLS) {
-		createShipDesign({ ...hull, engineDesignId: engine.value.id, engineCount: 1 });
-	}
-}
-
-seedDefaultDesigns();
-
-const explorerDesign = [...state.shipDesigns.values()].find((d) => d.name === "Explorer");
-
-createShip({
-	name: "ISS Explorer",
-	hostPlanetName: "Earth",
-	designId: explorerDesign?.id,
-});
-createShip({
-	name: "ISS Magellan",
-	hostPlanetName: "Mars",
-	designId: explorerDesign?.id,
-});
-createShip({
-	name: "ISS Kepler",
-	hostPlanetName: "Jupiter",
-	designId: explorerDesign?.id,
-});
-createShip({
-	name: "ISS Vespucci",
-	hostPlanetName: "Saturn",
-	designId: explorerDesign?.id,
-});
-createShip({
-	name: "ISS Zheng He",
-	hostPlanetName: "Venus",
-	designId: explorerDesign?.id,
-});
-createShip({
-	name: "ISS Shackleton",
-	hostPlanetName: "Earth",
-	designId: explorerDesign?.id,
-});
-
-const tankerCommandTree: CommandTree = {
-	entries: [
-		{
-			id: "fuel-check",
-			command: "refuel",
-			condition: { type: "fuel-below", threshold: 30 },
-			enabled: true,
-			origin: "ship",
-		},
-		{
-			id: "hull-check",
-			command: "overhaul",
-			condition: { type: "hull-below", threshold: 30 },
-			enabled: true,
-			origin: "ship",
-		},
-		{
-			id: "morale-check",
-			command: "shore-leave",
-			condition: { type: "morale-below", threshold: 40 },
-			enabled: true,
-			origin: "ship",
-		},
-		{
-			id: "refuel-fleet",
-			command: "refuel-ship",
-			condition: { type: "always" },
-			enabled: true,
-			origin: "ship",
-		},
-		{ id: "idle", command: "idle", condition: { type: "always" }, enabled: true, origin: "ship" },
-	],
-};
-const tankerDesignRef = [...state.shipDesigns.values()].find((d) => d.name === "Tanker");
-createShip({
-	name: "ISS Sheetz",
-	hostPlanetName: "Earth",
-	color: "#ffaa33",
-	designId: tankerDesignRef?.id,
-	commandTree: tankerCommandTree,
-});
-createShip({
-	name: "ISS Wawa",
-	hostPlanetName: "Jupiter",
-	color: "#ffaa33",
-	designId: tankerDesignRef?.id,
-	commandTree: tankerCommandTree,
-});
-state.asteroidBelts = createAsteroidBelts();
-rebuildEntityMaps();
-seedStartingColonies();
-initSurveyCounts();
-
-// Earth starts fully surveyed, with the specialty gate minerals found off-world.
-const [earthEntry, earthFound] = findBody("Earth");
-if (earthFound && isSurveyable(earthEntry)) {
-	earthEntry.survey = {
-		surveyLevel: 3,
-		deposits: generateEarthDeposits(),
-	};
-}
-
-buildBodyList();
-cacheStarEntry();
-
-// Select ship by default
-const [shipEntry, shipFound] = findShip();
-if (shipFound) selectBody(shipEntry);
-
 // Register transfer hooks
 setOnTransferComplete(onTransferComplete);
+setCrisisChoiceHandler((ship, choice) => {
+	if (!chooseCrisis(ship, choice)) return false;
+	const action = ship.action;
+	if (
+		action.progress >= 1 &&
+		!action.stalledUntilDay &&
+		(action.type === "investigate" || action.type === "survey-nearest")
+	)
+		completeAction(ship);
+	return true;
+});
 setTransferHooks(visualCommitTransfer, showTransferStatus, asteroidProxy);
 
 // Dismiss splash screen and reveal game UI
@@ -348,6 +260,7 @@ function disposeBodyEntry(entry: BodyEntry): void {
 }
 
 function teardownSystem(): void {
+	disposeOperationsOverlay();
 	state.bodyMeshes.forEach(disposeBodyEntry);
 	state.bodyMeshes.length = 0;
 	state.fleets.clear();
@@ -376,23 +289,9 @@ function teardownSystem(): void {
 	_missionCargoRunning.clear();
 	resetColonyWarningState();
 	document.getElementById("info-panel")?.classList.add("hidden");
+	clearSelectionCards();
 	document.getElementById("info-colony-section")?.replaceChildren();
 	document.getElementById("command-tree-container")?.replaceChildren();
-}
-
-function placeStartingShips(): void {
-	const firstPlanet =
-		state.bodyMeshes.find((e) => !isShipEntry(e) && e.data.type === "Planet")?.data.name ?? "Earth";
-	const expDesign = [...state.shipDesigns.values()].find((d) => d.name === "Explorer");
-	const tnkDesign = [...state.shipDesigns.values()].find((d) => d.name === "Tanker");
-	createShip({ name: "ISS Explorer", hostPlanetName: firstPlanet, designId: expDesign?.id });
-	createShip({
-		name: "ISS Sheetz",
-		hostPlanetName: firstPlanet,
-		color: "#ffaa33",
-		designId: tnkDesign?.id,
-		commandTree: tankerCommandTree,
-	});
 }
 
 function restoreSurveyVisuals(): void {
@@ -408,16 +307,22 @@ function restoreSurveyVisuals(): void {
 function restoreSystemContents(saved: SavedStateData): void {
 	restoreColonyState(saved);
 	rebuildProjectIndex();
-	if (!saved.colonies) seedStartingColonies();
-	seedMissingStartingCommandStaff(saved);
+	if (needsLegacyStartBackfill(saved)) {
+		if (!saved.colonies) seedStartingColonies();
+		seedMissingStartingCommandStaff(saved);
+	}
 	restoreSurveyState(saved);
 	restoreSurveyVisuals();
 	recreateSavedShips(saved);
 	for (const intent of saved.shipIntents ?? []) publishIntent(intent.shipName, intent);
 }
 
-function loadSystem(systemData: SystemData, saved?: SavedStateData): void {
+function loadSystem(systemData: SystemData, saved?: SavedStateData, fleetDemo = false): void {
+	const previousSelection = saved && state.selectedBody?.data.name;
 	teardownSystem();
+	clearNotifications();
+	const homeworld = saved?.homeworldBodyName ?? systemData.homeworldBodyName;
+	state.homeworldBodyName = homeworld;
 	state.simTime = new GameClock(saved?.simTime ?? 0);
 	state.firstSurveyCompleted = false;
 	state.BODIES = systemData.bodies;
@@ -433,15 +338,34 @@ function loadSystem(systemData: SystemData, saved?: SavedStateData): void {
 	rebuildEntityMaps();
 	if (saved) restoreSystemContents(saved);
 	else {
-		placeStartingShips();
-		seedStartingColonies();
+		initializeHomeworld(homeworld);
+		if (fleetDemo) placeFleetDemo();
 	}
 	rebuildEntityMaps();
+	initializeFrontier(systemData, !saved);
 	initSurveyCounts();
 	buildBodyList();
+	createOperationsOverlay();
+	nextOperationsRefresh = 0;
+	colonyBadgesDirty = true;
 	cacheStarEntry();
 	(document.querySelector(".system-name") as HTMLElement).textContent = `${systemData.name} \u25be`;
 	document.title = `Drift - ${systemData.name}`;
+	const selection =
+		(previousSelection && findBody(previousSelection)[0]) ||
+		((saved || fleetDemo) && findShip()[0]) ||
+		findBody(homeworld)[0];
+	if (selection) selectBody(selection);
+	updateAllPinnedPanels();
+	updateHUD(camera.position.distanceTo(controls.target));
+	pushResourceUpdate();
+	state.renderNeeded = true;
+	window.dispatchEvent(new Event("wake-render"));
+}
+
+function startFleetDemo(): void {
+	state.currentSystemKey = "sol";
+	loadSystem(sol, undefined, true);
 }
 
 function continueGame(saved: SavedStateData): boolean {
@@ -449,7 +373,11 @@ function continueGame(saved: SavedStateData): boolean {
 		["sol", { name: sol.name, seed: null as number | null, systemData: sol }],
 	]);
 	for (const system of saved.discoveredSystems) {
-		const generated = generateSystem(system.seed);
+		if (system.key === "sol") continue;
+		const generated = generateSystem(
+			system.seed,
+			system.key === saved.currentSystemKey ? saved.homeworldBodyName : undefined,
+		);
 		systems.set(system.key, {
 			name: system.name,
 			seed: system.seed,
@@ -464,33 +392,15 @@ function continueGame(saved: SavedStateData): boolean {
 	state.masterRng = seededRandom(MASTER_SEED);
 	const priorDraws = state.randomClickCount + (saved.personnelRngDraws ?? 0);
 	for (let i = 0; i < priorDraws; i++) state.masterRng();
-	const selectedName = state.selectedBody?.data.name;
-	clearNotifications();
 	loadSystem(system.systemData, saved);
-	const selection = (selectedName && findBody(selectedName)[0]) || findShip()[0];
-	if (selection) selectBody(selection);
-	updateAllPinnedPanels();
-	updateHUD(camera.position.distanceTo(controls.target));
-	pushResourceUpdate();
 	return true;
 }
-
-// ---------------------------------------------------------------------------
-// Setup UI and interaction
-// ---------------------------------------------------------------------------
-setupUI(loadSystem, continueGame);
-setupClickHandlers();
 
 // ---------------------------------------------------------------------------
 // Ship command dispatch
 // ---------------------------------------------------------------------------
 function surveyDuration(mass: number, ship: ShipEntry, targetLevel: number): number {
 	return getSurveyDuration(mass, ship, targetLevel, getSurveySpeedMultiplier());
-}
-
-function getSystemSeed(): number {
-	const sys = state.discoveredSystems.get(state.currentSystemKey);
-	return sys?.seed ?? 42;
 }
 
 function noAction(): ShipEntry["action"] {
@@ -510,22 +420,8 @@ function mkAction(
 function completeSurveyBody(body: BodyEntry & Surveyable): void {
 	const currentLevel = body.survey.surveyLevel;
 	if (currentLevel === 0) {
-		const deposits = generateDeposits(
-			getSystemSeed(),
-			body.data.name,
-			body.data.type,
-			body.data.radius,
-			{
-				isSol: state.currentSystemKey === "sol",
-				luminosity: state.discoveredSystems.get(state.currentSystemKey)?.systemData.luminosity,
-				distanceAU: body.data.distance,
-				parentDistanceAU: body.parentMesh ? findByMesh(body.parentMesh)?.data.distance : undefined,
-			},
-		);
-		body.survey = { surveyLevel: 1, deposits };
-		state.surveyedCount++;
-
-		const revealed = deposits.filter((deposit) => deposit.minSurveyLevel <= 1);
+		applySurfaceSurvey(body);
+		const revealed = body.survey.deposits.filter((deposit) => deposit.minSurveyLevel <= 1);
 		const names = revealed
 			.map((d) => d.resourceId)
 			.slice(0, 3)
@@ -549,6 +445,7 @@ function completeSurveyBody(body: BodyEntry & Surveyable): void {
 			{ bodyName: body.data.name, cause: `level ${newLevel}` },
 		);
 	}
+	discoverAnomaly(body);
 }
 
 function completeSurveyAsteroid(bodyName: string): void {
@@ -610,7 +507,6 @@ function completeSurvey(ship: ShipEntry): void {
 	const action = ship.action;
 	const bodyName = action.target ?? ship.hostPlanetName;
 	ship.action = noAction();
-	if (action.surveyLevel === undefined) ship.stationTarget = null;
 	updateCaptainLocation(ship);
 	if (resolveShipSensorLevel(ship) === 0) return;
 	if (action.surveyLevel !== undefined) {
@@ -654,6 +550,7 @@ function routeToColony(
 		ship.action = mkAction(actionId, actionId, state.simTime.days, duration());
 		return name;
 	}
+	if (getDepartureWeatherHold(ship, name)) return null;
 	if (!initiateTransfer(ship, port)) {
 		addNotification("low-fuel", strandedMsg, { shipName: ship.data.name });
 		ship.action = noAction();
@@ -673,31 +570,27 @@ function handleSurveyMoonFirst(ship: ShipEntry): boolean {
 	const unsurvevedMoons = getUnsurvevedMoonsOfHost(ship);
 	if (unsurvevedMoons.length === 0) return false;
 	const moon = unsurvevedMoons[0];
-	const moonCurrentLevel = isSurveyable(moon) ? moon.survey.surveyLevel : 0;
-	const dur = surveyDuration((moon.data as { mass: number }).mass, ship, moonCurrentLevel + 1);
-	ship.action = mkAction("survey-nearest", "survey", state.simTime.days, dur, moon.data.name);
-	publishIntent(ship.data.name, {
-		type: "surveying",
-		target: moon.data.name,
-		shipName: ship.data.name,
-	});
+	if (moon.data.name === (ship.stationTarget ?? ship.hostPlanetName)) return false;
+	const budget = getSurveyRoundTripBudget(ship, moon);
+	if (budget === null) return false;
+	handleSurveyTransfer(ship, moon.data.name, moon, budget);
 	return true;
 }
 
 function handleSurveyAtLocation(ship: ShipEntry, target: string, targetMass: number): void {
-	const [targetBody, targetBodyFound] = findBody(target);
-	const currentLevel =
-		targetBodyFound && isSurveyable(targetBody) ? targetBody.survey.surveyLevel : 0;
+	const [entity] = resolveEntity(target);
+	const currentLevel = entity?.survey?.surveyLevel ?? 0;
 	const dur = surveyDuration(targetMass, ship, currentLevel + 1);
 	ship.action = mkAction("survey-nearest", "survey", state.simTime.days, dur, target);
-	ship.stationTarget = null;
-	updateCaptainLocation(ship);
+	ship.action.surveyLevel = currentLevel + 1;
+	resumeInterruptedScan(ship);
 	publishIntent(ship.data.name, { type: "surveying", target, shipName: ship.data.name });
 }
 
 function handleSurveyLowFuel(ship: ShipEntry): void {
 	const [colony, colonyFound] = getNearestColonyForShip(ship);
 	if (colonyFound && colony.data.name !== (ship.stationTarget ?? ship.hostPlanetName)) {
+		if (getDepartureWeatherHold(ship, colony.data.name)) return;
 		if (initiateTransfer(ship, colony)) {
 			ship.action = mkAction("refuel", "refuel");
 		} else {
@@ -717,6 +610,11 @@ function handleSurveyTransfer(
 	targetBody: BodyEntry,
 	fuelBudgetKg: number,
 ): void {
+	if (getDepartureWeatherHold(ship, target)) {
+		if (ship.surveyPlan && ship.surveyPlan.targets[0] !== target)
+			ship.surveyPlan.targets.unshift(target);
+		return;
+	}
 	gameLog(`[dispatch] ${ship.data.name}: initiating transfer to ${target}`);
 	if (initiateTransfer(ship, targetBody, false, fuelBudgetKg)) {
 		ship.action = mkAction("survey-nearest", "survey", 0, 0, target);
@@ -768,13 +666,7 @@ function handleSurveyCommand(ship: ShipEntry): void {
 			: null);
 	if (!targetBody) return;
 
-	const isAtTarget = target === ship.hostPlanetName;
-	const isMoonOfHost =
-		targetBody.isMoon &&
-		targetBody.parentMesh &&
-		findByMesh(targetBody?.parentMesh)?.data.name === ship.hostPlanetName;
-
-	if (isAtTarget || isMoonOfHost) {
+	if (target === (ship.stationTarget ?? ship.hostPlanetName)) {
 		handleSurveyAtLocation(ship, target, resolved.mass);
 		return;
 	}
@@ -901,6 +793,7 @@ const _missionCargoRunning = new Set<string>();
 
 let _dispatchDepth = 0;
 function dispatchCommand(ship: ShipEntry, result: CommandResult): void {
+	if (result.action === "transfer" && getDepartureWeatherHold(ship, result.target)) return;
 	_dispatchDepth++;
 	if (_dispatchDepth > 5) {
 		console.error(
@@ -927,6 +820,15 @@ function dispatchCommand(ship: ShipEntry, result: CommandResult): void {
 	switch (result.action) {
 		case "survey":
 			handleSurveyCommand(ship);
+			break;
+		case "investigate":
+			if (startInvestigation(ship, result.target, getSurveySpeedMultiplier())) {
+				publishIntent(ship.data.name, {
+					type: "idle",
+					location: ship.action.target ?? ship.hostPlanetName,
+					shipName: ship.data.name,
+				});
+			}
 			break;
 		case "transfer":
 			handleTransferCommand(ship, result);
@@ -964,7 +866,7 @@ function dispatchCommand(ship: ShipEntry, result: CommandResult): void {
 	_dispatchDepth = 0;
 }
 
-function completeAction(ship: ShipEntry): void {
+function completeAction(ship: ShipEntry, day = state.simTime.days): void {
 	gameLog(`[completeAction] ${ship.data.name}: ${ship.action.type} completed`);
 	incrementExperience(ship);
 	_lastCommandEval.delete(ship.data.name);
@@ -972,6 +874,11 @@ function completeAction(ship: ShipEntry): void {
 	const actionType = ship.action.type;
 	if (actionType === "survey-nearest") {
 		completeSurvey(ship);
+	} else if (actionType === "investigate") {
+		completeInvestigation(ship, day);
+		ship.action = noAction();
+		invalidateSurveyTargetCache();
+		pushResourceUpdate();
 	} else if (actionType === "shore-leave") {
 		ship.crew.lastShoreLeave = state.simTime.days;
 		ship.crew.leadershipDaysSaved = 0;
@@ -1025,6 +932,11 @@ function tickActionTimer(ship: ShipEntry, simDt: number): boolean {
 		}
 	}
 	const type = ship.action.type;
+	if (type === "survey-nearest" || type === "investigate") {
+		const day = advanceScanAction(ship, simDt, state.simTime.days);
+		if (day !== undefined) completeAction(ship, day);
+		return true;
+	}
 	if (
 		(type === "shore-leave" || type === "overhaul" || type === "major-refit") &&
 		!colonyOffersService(ship.stationTarget ?? ship.hostPlanetName, type)
@@ -1072,6 +984,7 @@ function dispatchResolvedCommand(
 	ship: ShipEntry,
 	directive: { source: "safety" | "immediate" | "standing"; command: CommandResult },
 ): void {
+	if (directive.command.holdReason === "solar-flare") return;
 	if (directive.source === "safety" || directive.source === "immediate") {
 		const action = directive.command.action;
 		const reason =
@@ -1136,11 +1049,17 @@ function handleMissionTransfer(ship: ShipEntry, targetName: string): void {
 		step.holdReason = `Transfer to ${targetName} needs at least 1 km of separation`;
 		return;
 	}
+	const hold = getDepartureWeatherHold(ship, targetName);
+	if (hold) {
+		step.holdReason = hold;
+		return;
+	}
 	if (!initiateTransfer(ship, target)) {
 		step.holdReason = `Insufficient fuel for transfer to ${targetName}`;
 		return;
 	}
 	delete step.holdReason;
+	if (step.rescueReturn) step.target = targetName;
 	ship.missionTransferStepId = step.id;
 	ship.action = mkAction("transfer-to", step.id, 0, 0, targetName);
 	publishIntent(ship.data.name, {
@@ -1219,6 +1138,8 @@ function startSurveyOnArrival(ship: ShipEntry): void {
 	const targetLevel = currentLevel + 1;
 	const mass = resolved?.mass ?? EARTH_MASS_KG;
 	startActionTimer(ship, surveyDuration(mass, ship, targetLevel));
+	ship.action.surveyLevel = targetLevel;
+	resumeInterruptedScan(ship);
 	publishIntent(ship.data.name, {
 		type: "surveying",
 		target: surveyTarget ?? ship.hostPlanetName,
@@ -1287,7 +1208,8 @@ export function onTransferComplete(ship: ShipEntry, targetBodyName: string): voi
 	completeMissionTransfer(ship, targetBodyName);
 	completeFleetTransfer(ship, targetBodyName);
 
-	if (!startFleetSurveyOnArrival(ship, targetBodyName)) startArrivalAction(ship);
+	if (startFleetSurveyOnArrival(ship, targetBodyName)) resumeInterruptedScan(ship);
+	else startArrivalAction(ship);
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,6 +1227,10 @@ const _perfTimings: PerfTimings = {
 };
 
 const FRAME_INTERVAL = 1000 / 30; // 30fps cap
+const OPERATIONS_REFRESH_INTERVAL = 160;
+let nextOperationsRefresh = 0;
+let lastOperationsSelection: BodyEntry | null = null;
+let colonyBadgesDirty = true;
 let lastFrameTime = 0;
 let rafId = 0;
 let loopRunning = false;
@@ -1338,8 +1264,11 @@ function stopBackgroundTick(): void {
 }
 
 function advanceColoniesAndCommission(simDt: number): void {
+	const fromDay = state.simTime.days;
 	state.simTime.advanceDays(simDt);
+	decayWreckSalvage(fromDay, state.simTime.days);
 	tickColonies(simDt);
+	colonyBadgesDirty = true;
 	const ships = commissionCompletedShipbuilds();
 	if (ships.length > 0) buildBodyList();
 }
@@ -1384,15 +1313,14 @@ function runBackgroundTick(): void {
 	if (simDt <= 0) return;
 
 	advanceColoniesAndCommission(simDt);
-	tickShips(simDt, (entry) => {
-		if (entry.shipState === "transferring") {
-			const elapsed = state.simTime.days - entry.transferStartTime;
-			if (isTransferComplete(elapsed, entry.transferTimeDays)) {
-				completeTransferState(entry);
-			}
-		}
-	});
+	tickShips(simDt);
+	for (const entry of state.bodyMeshes) {
+		if (isShipEntry(entry) && entry.shipState === "transferring" && isShipTransferDue(entry))
+			completeTransferState(entry);
+	}
 	tickFleetSimulation(simDt);
+	settleWrecks(state.simTime.days);
+	tickCharterMilestones();
 }
 
 // Pause or background-tick when tab is hidden
@@ -1467,13 +1395,29 @@ function tickSimulation(dt: number, simActive: boolean): [number, number, number
 				});
 			}
 		});
-		updatePositions(dt, cachedCamDist);
+		updatePositions(dt, cachedCamDist, false, simDt);
 		tickFleetSimulation(simDt);
+		settleWrecks(state.simTime.days);
+		tickCharterMilestones();
 	}
 	const t1 = performance.now();
 	if (simActive) updateAsteroids(dt);
 	const t2 = performance.now();
 	return [t0, t1, t2];
+}
+
+function refreshOperations(now: number, simActive: boolean): void {
+	if (now < nextOperationsRefresh && simActive && state.selectedBody === lastOperationsSelection)
+		return;
+	nextOperationsRefresh = now + OPERATIONS_REFRESH_INTERVAL;
+	lastOperationsSelection = state.selectedBody;
+	const data = readOperationsMap();
+	operationsOverlay?.refresh(data);
+	refreshContactBadges(data.contacts);
+	if (colonyBadgesDirty) {
+		refreshColonyBottleneckBadges();
+		colonyBadgesDirty = false;
+	}
 }
 
 function tickCameraAndLabels(dt: number): [number, number] {
@@ -1491,7 +1435,7 @@ function tickCameraAndLabels(dt: number): [number, number] {
 	cachedCamDist = camera.position.distanceTo(controls.target);
 	updateLabels(cachedCamDist);
 	const t3 = performance.now();
-	if (state.selectedBody) updateSelectedBody();
+	updateSelectedBody();
 	updateAllPinnedPanels();
 	updateHUD(cachedCamDist);
 	const t4 = performance.now();
@@ -1502,6 +1446,7 @@ function tickRenderAndPerf(t0: number, t1: number, t2: number, t3: number, t4: n
 	if (starEntry && (starEntry.mesh.material as THREE.ShaderMaterial).uniforms) {
 		(starEntry.mesh.material as THREE.ShaderMaterial).uniforms.uTime.value = timer.getElapsed();
 	}
+	operationsOverlay?.update(timer.getElapsed(), renderer.domElement.clientHeight);
 	renderer.render(scene, camera);
 	const t5 = performance.now();
 
@@ -1536,14 +1481,25 @@ function animate(now: number): void {
 	const simActive = state.timeSpeed !== 0;
 	const hasActiveCamera = !!state.flyTo;
 
+	if (!simActive && !hasActiveCamera && !state.renderNeeded && operationsOverlay?.pulsing) {
+		// Keep only the distress animation running while the simulation and camera are paused.
+		operationsOverlay.update(timer.getElapsed(), renderer.domElement.clientHeight);
+		renderer.render(scene, camera);
+		return;
+	}
+
 	tickDebugStep();
 	const [t0, t1, t2] = tickSimulation(dt, simActive);
+	refreshOperations(now, simActive);
 	const [t3, t4] = tickCameraAndLabels(dt);
 	tickRenderAndPerf(t0, t1, t2, t3, t4);
 
-	// When paused with no camera animation, consume the dirty flag and stop
 	state.renderNeeded = false;
-	if (!simActive && !hasActiveCamera) stopLoop();
+	if (!simActive && !hasActiveCamera && !operationsOverlay?.pulsing) stopLoop();
 }
 
+setupUI(loadSystem, continueGame, startFleetDemo);
+setupClickHandlers();
+if (new URLSearchParams(location.search).get("start") === "fleet-demo") startFleetDemo();
+else loadSystem(sol);
 startLoop();

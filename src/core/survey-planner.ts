@@ -1,10 +1,16 @@
-import { DIST_SCALE } from "../math/orbit";
 import { AU_TO_KM, quoteTransferLeg } from "../math/ship-physics";
-import type { ShipEntry, ShipPhysicsState, SurveyCandidate, SurveyPlan } from "../types";
+import { canonicalPositionAU } from "../math/transfer";
+import type {
+	ShipEntry,
+	ShipPhysicsState,
+	SurveyCandidate,
+	SurveyPlan,
+	Vector3Like,
+} from "../types";
 import { isSurveyable } from "../types";
 import { getNearestColonyForShip } from "./colonies";
 import { computeSafetyMargin } from "./commander";
-import { collectAsteroidCandidates, collectBodyCandidates } from "./commands";
+import { collectSurveyCandidates, surveyOriginAU } from "./commands";
 import { findBody } from "./entities";
 import { clearIntent, getClaimedTargets, publishIntent } from "./intents";
 import {
@@ -13,7 +19,6 @@ import {
 	resolveCrewDeploymentLimit,
 	resolveOperationalProfile,
 	resolveShipPhysics,
-	resolveShipSensorLevel,
 	shipUsesCrewMorale,
 } from "./ship-utils";
 import { state } from "./state";
@@ -36,35 +41,12 @@ function publishPlanClaims(shipName: string, targets: string[]): void {
 	});
 }
 
-/** Convert world-space position to AU distance from star. */
-function worldToAU(x: number, z: number): number {
-	const worldR = Math.sqrt(x * x + z * z);
-	return (worldR / DIST_SCALE) ** 2;
+function separationSquared(a: Vector3Like, b: Vector3Like): number {
+	return (a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2;
 }
 
-/** Estimate km distance between two world-space points using AU chord distance. */
-function candidateDistKm(ax: number, az: number, bx: number, bz: number): number {
-	const auA = worldToAU(ax, az);
-	const auB = worldToAU(bx, bz);
-	const angleA = Math.atan2(az, ax);
-	const angleB = Math.atan2(bz, bx);
-	const axAU = Math.cos(angleA) * auA;
-	const azAU = Math.sin(angleA) * auA;
-	const bxAU = Math.cos(angleB) * auB;
-	const bzAU = Math.sin(angleB) * auB;
-	return Math.hypot(bxAU - axAU, bzAU - azAU) * AU_TO_KM;
-}
-
-/** Collect all candidates reachable by this ship's sensor level with world positions. */
-function collectPlanCandidates(ship: ShipEntry): SurveyCandidate[] {
-	const sx = ship.mesh.position.x;
-	const sz = ship.mesh.position.z;
-	const claimed = getClaimedTargets(ship.data.name);
-	const maxLevel = resolveShipSensorLevel(ship);
-	return [
-		...collectBodyCandidates(sx, sz, claimed, maxLevel),
-		...collectAsteroidCandidates(sx, sz, claimed, maxLevel),
-	];
+function candidateDistKm(a: Vector3Like, b: Vector3Like): number {
+	return Math.sqrt(separationSquared(a, b)) * AU_TO_KM;
 }
 
 /** Get the morale threshold from the ship's command tree (or default 30). */
@@ -85,10 +67,8 @@ interface TourResult {
 /** Simulate a greedy nearest-neighbor tour at a given acceleration. */
 function simulateTour(
 	candidates: SurveyCandidate[],
-	startX: number,
-	startZ: number,
-	colonyX: number,
-	colonyZ: number,
+	start: Vector3Like,
+	colony: Vector3Like,
 	accelG: number,
 	fuelBudgetKg: number,
 	daysBudget: number,
@@ -98,8 +78,7 @@ function simulateTour(
 ): TourResult {
 	const remaining = [...candidates];
 	const targets: string[] = [];
-	let curX = startX;
-	let curZ = startZ;
+	let current = start;
 	let fuelUsed = 0;
 	let daysUsed = 0;
 	let awakeDays = 0;
@@ -109,9 +88,7 @@ function simulateTour(
 		let bestIdx = 0;
 		let bestDistSq = Number.POSITIVE_INFINITY;
 		for (let i = 0; i < remaining.length; i++) {
-			const dx = remaining[i].x - curX;
-			const dz = remaining[i].z - curZ;
-			const d2 = dx * dx + dz * dz;
+			const d2 = separationSquared(remaining[i].position, current);
 			if (d2 < bestDistSq) {
 				bestDistSq = d2;
 				bestIdx = i;
@@ -119,7 +96,7 @@ function simulateTour(
 		}
 
 		const next = remaining[bestIdx];
-		const hopDistKm = candidateDistKm(curX, curZ, next.x, next.z);
+		const hopDistKm = candidateDistKm(current, next.position);
 		const remainingFuel = physics.fuelKg - fuelUsed;
 		const hopCost = quoteTransferLeg(
 			hopDistKm,
@@ -128,7 +105,7 @@ function simulateTour(
 		);
 
 		// Check return cost from this candidate
-		const returnDistKm = candidateDistKm(next.x, next.z, colonyX, colonyZ);
+		const returnDistKm = candidateDistKm(next.position, colony);
 		const returnCost = quoteTransferLeg(
 			returnDistKm,
 			{ ...physics, accelG, fuelKg: Math.max(0, remainingFuel - hopCost.totalFuelKg) },
@@ -145,8 +122,7 @@ function simulateTour(
 		fuelUsed += hopCost.totalFuelKg;
 		daysUsed += hopCost.transferDays + AVG_SURVEY_DAYS;
 		awakeDays = projectedDays;
-		curX = next.x;
-		curZ = next.z;
+		current = next.position;
 		remaining.splice(bestIdx, 1);
 	}
 
@@ -160,7 +136,7 @@ function tourDistance(names: string[], candidates: SurveyCandidate[]): number {
 	for (let i = 0; i + 1 < names.length; i++) {
 		const a = byName.get(names[i]);
 		const b = byName.get(names[i + 1]);
-		if (a && b) total += candidateDistKm(a.x, a.z, b.x, b.z);
+		if (a && b) total += candidateDistKm(a.position, b.position);
 	}
 	return total;
 }
@@ -212,8 +188,7 @@ function selectBestTour(
 function computeReturnFuelKg(
 	targets: string[],
 	candidates: SurveyCandidate[],
-	colonyX: number,
-	colonyZ: number,
+	colony: Vector3Like,
 	accelG: number,
 	physics: ShipPhysicsState & { fuelCapacityKg: number },
 	opMult: number,
@@ -221,7 +196,7 @@ function computeReturnFuelKg(
 	if (targets.length === 0) return 0;
 	const lastTarget = candidates.find((c) => c.name === targets[targets.length - 1]);
 	if (!lastTarget) return 0;
-	const returnDist = candidateDistKm(lastTarget.x, lastTarget.z, colonyX, colonyZ);
+	const returnDist = candidateDistKm(lastTarget.position, colony);
 	const returnCost = quoteTransferLeg(returnDist, { ...physics, accelG }, opMult);
 	return returnCost.totalFuelKg;
 }
@@ -233,7 +208,7 @@ function computeReturnFuelKg(
 export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 	if (resolveCommander(ship).initiative < 0.15) return null;
 
-	const candidates = collectPlanCandidates(ship);
+	const candidates = collectSurveyCandidates(ship);
 	if (candidates.length < MIN_PLAN_TARGETS) return null;
 
 	const [colony, colonyFound] = getNearestColonyForShip(ship);
@@ -241,10 +216,8 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 	const [colonyBody, colonyBodyFound] = findBody(colony.data.name);
 	if (!colonyBodyFound) return null;
 
-	const colonyX = colonyBody.mesh.position.x;
-	const colonyZ = colonyBody.mesh.position.z;
-	const shipX = ship.mesh.position.x;
-	const shipZ = ship.mesh.position.z;
+	const homePosition = canonicalPositionAU(colonyBody);
+	const origin = surveyOriginAU(ship);
 
 	const physics = resolveShipPhysics(ship);
 	const opMult = state.fuelBurnMultiplier;
@@ -269,10 +242,8 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 		return {
 			tour: simulateTour(
 				candidates,
-				shipX,
-				shipZ,
-				colonyX,
-				colonyZ,
+				origin,
+				homePosition,
 				accelG,
 				ship.fuelKg / margin,
 				daysBudget,
@@ -294,8 +265,7 @@ export function computeSurveyPlan(ship: ShipEntry): SurveyPlan | null {
 	const returnFuelKg = computeReturnFuelKg(
 		best.targets,
 		candidates,
-		colonyX,
-		colonyZ,
+		homePosition,
 		best.accelG,
 		physicsParams,
 		opMult,

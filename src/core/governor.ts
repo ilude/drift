@@ -21,7 +21,10 @@ export function defaultGovernorPolicy(): GovernorPolicy {
 	};
 }
 
-type GovernorContext = Pick<AppState, "administrators" | "scientists" | "supplyMultiplier">;
+type GovernorContext = Pick<
+	AppState,
+	"administrators" | "scientists" | "supplyMultiplier" | "homeworldBodyName"
+>;
 
 export function getGovernor(colony: ColonyState, game: Pick<AppState, "administrators">) {
 	const person = game.administrators.get(colony.governorId ?? "");
@@ -154,7 +157,7 @@ function governorPolicyBlock(colony: ColonyState, game: GovernorContext, allocat
 export function previewGovernorDecision(
 	colony: ColonyState,
 	game: GovernorContext,
-	environment: ColonyEnvironment = {},
+	environment: ColonyEnvironment = { isHomeworld: colony.bodyName === game.homeworldBodyName },
 ): { decision: GovernorDecision | null; reason: string } {
 	const allocationPct = Math.max(0, Math.min(100, colony.governorPolicy.allocationCapPct));
 	const blocked = governorPolicyBlock(colony, game, allocationPct);

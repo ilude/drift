@@ -1,7 +1,8 @@
 import { getHullMaterial } from "../data/components";
 import { crewDeploymentDays, findResearch } from "../data/research";
 import { getSolStarterSeams } from "../data/resources";
-import { deriveOperationalProfile } from "../math/ship-design-calc";
+import { computeShipSalvage, deriveOperationalProfile } from "../math/ship-design-calc";
+import { ENGINE_TYPES } from "../math/ship-physics";
 import type {
 	AppState,
 	CategoryKey,
@@ -81,7 +82,7 @@ export function speedLabel(timeSpeed: number): string {
 
 export const MASTER_SEED: number = 42;
 const SAVE_KEY = "solar-sim-state";
-const SAVE_VERSION = 12;
+const SAVE_VERSION = 13;
 
 function newIdCounters(): IdCounters {
 	return {
@@ -104,9 +105,11 @@ export const state: AppState = {
 	selectedBody: null,
 	flyTo: null,
 	simTime: new GameClock(0),
-	timeSpeed: 1,
+	timeSpeed: 0,
 	backgroundSim: false,
 	currentSystemKey: "sol",
+	homeworldBodyName: "Earth",
+	frontier: {},
 	systemLuminosity: 1,
 	discoveredSystems: new Map(),
 	masterRng: null,
@@ -178,6 +181,7 @@ export const state: AppState = {
 		"fleet-diverted": false,
 		"scientist-graduated": false,
 		"personnel-graduated": false,
+		crisis: true,
 	},
 	firstSurveyCompleted: false,
 	surveyedCount: 0,
@@ -231,6 +235,7 @@ export function restoreSurveyState(saved: SavedStateData): void {
 }
 
 export function saveState(): boolean {
+	if (state.isSandboxDemo) return false;
 	const systems: SavedStateData["discoveredSystems"] = [];
 	state.discoveredSystems.forEach((sys, key) => {
 		if (key === "sol" || sys.seed === null) return;
@@ -244,6 +249,10 @@ export function saveState(): boolean {
 			id: ship.id,
 			designId: ship.designId,
 			status: ship.status,
+			radiationDoseDays: ship.radiationDoseDays ?? 0,
+			radiationCrisisCount: ship.radiationCrisisCount,
+			lastCrisisDay: ship.lastCrisisDay,
+			interruptedScan: ship.interruptedScan,
 			burnMode: ship.burnMode,
 			color: ship.data.color,
 			stats: ship.designStats,
@@ -275,6 +284,7 @@ export function saveState(): boolean {
 			maintenance: { ...ship.maintenance },
 			commandTree: { entries: [...ship.commandTree.entries] },
 			cargoHold: { ...(ship.cargoHold ?? {}) },
+			offworldOre: ship.offworldOre && { ...ship.offworldOre },
 			missionOrders: (ship.missionOrders ?? []).map((s) => ({ ...s })),
 			missionOrderIndex: ship.missionOrderIndex ?? 0,
 			...(ship.surveyPlan
@@ -293,6 +303,12 @@ export function saveState(): boolean {
 						transferOrigin: ship.transferOrigin,
 						transferStartTime: ship.transferStartTime,
 						transferTimeDays: ship.transferTimeDays,
+						physicalStartTime: ship.physicalStartTime,
+						physicalDurationDays: ship.physicalDurationDays,
+						physicalOriginBodyName: ship.physicalOriginBodyName,
+						transferArrivalNotBeforeDay: ship.transferArrivalNotBeforeDay,
+						visualStartTime: ship.visualStartTime,
+						visualDurationDays: ship.visualDurationDays,
 						transferFuelTotal: ship.transferFuelTotal,
 						transferAccelG: ship.transferAccelG,
 						transferDisplayStart: ship.transferDisplayStart,
@@ -317,6 +333,8 @@ export function saveState(): boolean {
 		version: SAVE_VERSION,
 		simTime: state.simTime.days,
 		currentSystemKey: state.currentSystemKey,
+		homeworldBodyName: state.homeworldBodyName,
+		frontier: { ...state.frontier, wrecks: state.frontier.wrecks ?? [] },
 		randomClickCount: state.randomClickCount,
 		personnelRngDraws: state.personnelRngDraws,
 		discoveredSystems: systems,
@@ -391,7 +409,7 @@ function migrateEarthSupplies(colony: ColonyState): void {
 	if (colony.bodyName !== "Earth") return;
 	const oldDrain =
 		computeSupplyDrain(colony.population, 1, 1) + (colony.installations.school ?? 0) * 25;
-	const newDrain = getColonyDailySupplyDrain(colony, 1);
+	const newDrain = getColonyDailySupplyDrain(colony, 1, { isHomeworld: true });
 	if (oldDrain > 0) colony.stockpile.supplies *= newDrain / oldDrain;
 }
 
@@ -431,6 +449,37 @@ function migrateSolSeams(saved: SavedStateData): void {
 	}
 }
 
+/** Before D3, derelicts retained their cargo but had no rescuable roster. */
+function migrateLegacyWrecks(saved: SavedStateData): void {
+	saved.frontier ??= {};
+	const frontier = saved.frontier;
+	if (Array.isArray(frontier.milestones)) delete frontier.milestones;
+	if (frontier.wrecks?.length) return;
+	frontier.wrecks = [];
+	for (const ship of saved.ships ?? []) {
+		if (ship?.status !== "derelict" || ship.shipState === "transferring") continue;
+		const design = saved.shipDesigns?.find(({ id }) => id === ship.designId);
+		const engineDesign = saved.engineDesigns?.find(({ id }) => id === design?.engineDesignId);
+		const dryMassKg =
+			ship.dryMassKg ??
+			design?.dryMassKg ??
+			ENGINE_TYPES.find(({ id }) => id === ship.engineId)?.dryMassKg ??
+			0;
+		frontier.wrecks.push({
+			id: `wreck:${ship.id ?? ship.name}`,
+			name: `${ship.name} wreck`,
+			bodyName: ship.stationTarget ?? ship.hostPlanetName,
+			source: "ship",
+			salvage: computeShipSalvage({ ...design, engineDesign, dryMassKg }, ship.cargoHold),
+			strandedPersonIds: [],
+			rescueDeadlineDay: null,
+			createdDay: saved.simTime,
+			decayEndDay: saved.simTime + 180,
+		});
+		ship.cargoHold = {};
+	}
+}
+
 function migrateVersionedState(migrated: SavedStateData): SavedStateData {
 	if (migrated.version === 4) migrated.version = 5;
 	if (migrated.version === 5) {
@@ -453,6 +502,17 @@ function migrateVersionedState(migrated: SavedStateData): SavedStateData {
 		migrateSolSeams(migrated);
 		migrated.version = 12;
 	}
+	if (migrated.version === 12) {
+		// Legacy generated starts seeded their first populated colony on a solid body.
+		migrated.homeworldBodyName ??=
+			migrated.currentSystemKey === "sol"
+				? "Earth"
+				: migrated.colonies?.find((colony) => colony.population > 0)?.bodyName;
+		migrateLegacyWrecks(migrated);
+		for (const ship of migrated.ships ?? []) ship.radiationDoseDays ??= 0;
+		// Placements and discovery are reconciled after the system and its surveys are restored.
+		migrated.version = 13;
+	}
 	return migrated;
 }
 
@@ -474,6 +534,8 @@ function migrateSavedState(data: SavedStateData | Record<string, unknown>): Save
 	}
 
 	const migrated = migrateVersionedState(data as SavedStateData);
+	// D2 development saves were already v13, but had no real wreck inventory.
+	if (migrated.version === 13 && !migrated.frontier?.wrecks) migrateLegacyWrecks(migrated);
 	return migrated.version === SAVE_VERSION &&
 		Number.isFinite(migrated.simTime) &&
 		typeof migrated.currentSystemKey === "string" &&
@@ -486,11 +548,22 @@ function migrateSavedState(data: SavedStateData | Record<string, unknown>): Save
 		: null;
 }
 
+// Before v12, saves could omit the colony and command-staff data the runtime seeded.
+const legacyStarts = new WeakSet<SavedStateData>();
+
+export function needsLegacyStartBackfill(saved: SavedStateData): boolean {
+	return legacyStarts.has(saved);
+}
+
 export function loadSavedState(): SavedStateData | null {
 	try {
 		const raw = localStorage.getItem(SAVE_KEY);
 		if (!raw) return null;
-		return migrateSavedState(JSON.parse(raw) as SavedStateData);
+		const data = JSON.parse(raw) as SavedStateData;
+		const legacy = data.version < 12;
+		const saved = migrateSavedState(data);
+		if (legacy && saved) legacyStarts.add(saved);
+		return saved;
 	} catch (_) {
 		return null;
 	}
@@ -542,6 +615,12 @@ function restoreShipFields(ship: ShipEntry, saved: SavedShipData): void {
 	}
 	if (saved.commandTree) ship.commandTree = saved.commandTree;
 	ship.status = saved.status;
+	ship.radiationDoseDays = Number.isFinite(saved.radiationDoseDays)
+		? Math.max(0, saved.radiationDoseDays ?? 0)
+		: 0;
+	ship.radiationCrisisCount = saved.radiationCrisisCount;
+	ship.lastCrisisDay = saved.lastCrisisDay;
+	ship.interruptedScan = saved.interruptedScan && { ...saved.interruptedScan };
 	ship.burnMode = saved.burnMode === "sprint" ? "sprint" : "cruise";
 	ship.transferAccelG = saved.transferAccelG;
 	ship.captainId = saved.captainId ?? null;
@@ -565,6 +644,7 @@ function restoreShipOrders(ship: ShipEntry, saved: SavedShipData): void {
 		ship.surveyPlan = null;
 	}
 	ship.cargoHold = saved.cargoHold ? { ...saved.cargoHold } : {};
+	ship.offworldOre = saved.offworldOre && { ...saved.offworldOre };
 	ship.missionOrders = (saved.missionOrders ?? []).map((s) => ({ ...s }));
 	ship.missionOrderIndex = saved.missionOrderIndex ?? 0;
 }
@@ -599,6 +679,13 @@ function restoreTransferState(ship: ShipEntry, saved: SavedShipData): void {
 	ship.transferFuelTotal = saved.transferFuelTotal ?? 0;
 	ship.transferDisplayStart = saved.transferDisplayStart ?? ship.transferStartTime;
 	ship.transferDisplayDays = saved.transferDisplayDays ?? ship.transferTimeDays;
+	ship.physicalStartTime = saved.physicalStartTime ?? ship.transferDisplayStart;
+	ship.physicalDurationDays = saved.physicalDurationDays ?? ship.transferDisplayDays;
+	ship.physicalOriginBodyName =
+		saved.physicalOriginBodyName ?? ship.transferOrigin ?? ship.hostPlanetName;
+	ship.transferArrivalNotBeforeDay = saved.transferArrivalNotBeforeDay;
+	ship.visualStartTime = saved.visualStartTime;
+	ship.visualDurationDays = saved.visualDurationDays;
 	applySplineFields(ship, saved);
 }
 
@@ -749,12 +836,28 @@ function restoreResearchProjects(savedData: SavedStateData): void {
 	}
 }
 
+export function resetGameProgress(): void {
+	const personnelRngDraws = state.personnelRngDraws;
+	restoreColonyState(null);
+	state.personnelRngDraws = personnelRngDraws;
+	state.researchedTechs.clear();
+	state.engineDesigns.clear();
+	state.shipDesigns.clear();
+	state.missileDesigns.clear();
+	state.turretDesigns.clear();
+	state.sensorDesigns.clear();
+	state.idCounters = newIdCounters();
+}
+
 export function restoreColonyState(savedData: SavedStateData | null): void {
+	state.isSandboxDemo = false;
 	state.colonies.clear();
 	state.scientists.clear();
 	state.officers.clear();
 	state.administrators.clear();
 	state.fleets.clear();
+	state.frontier = structuredClone(savedData?.frontier ?? {});
+	if (savedData?.homeworldBodyName) state.homeworldBodyName = savedData.homeworldBodyName;
 	state.lostShips = (savedData?.lostShips ?? []).map(copyLostShip);
 	state.personnelRngDraws = savedData?.personnelRngDraws ?? 0;
 	state.researchProjects.clear();

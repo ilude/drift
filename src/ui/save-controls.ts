@@ -10,6 +10,14 @@ function closeOperationsPanels(): void {
 	personnel?.querySelector(".operations-content")?.replaceChildren();
 }
 
+export function refreshSaveControl(): void {
+	const button = document.querySelector<HTMLButtonElement>("#btn-save");
+	if (!button) return;
+	button.disabled = !!state.isSandboxDemo;
+	const label = state.isSandboxDemo ? "Sandbox mode (campaign save protected)" : "Save";
+	if (button.textContent !== label) button.textContent = label;
+}
+
 export function setupSaveControls(continueGame: (saved: SavedStateData) => boolean): void {
 	const loadButton = document.querySelector<HTMLButtonElement>("#btn-load");
 	if (!loadButton) return;
@@ -19,7 +27,10 @@ export function setupSaveControls(continueGame: (saved: SavedStateData) => boole
 		if (label) label.textContent = day === undefined ? "" : `Last local save: Day ${Math.floor(day)}`;
 	};
 	showLastSave(loadSavedState()?.simTime);
+	refreshSaveControl();
+	window.addEventListener("wake-render", refreshSaveControl);
 	document.getElementById("btn-save")?.addEventListener("click", () => {
+		if (state.isSandboxDemo) return;
 		const saved = saveState();
 		if (saved) showLastSave(state.simTime.days);
 		addNotification("info", saved ? "Game saved." : "Unable to save the game.");

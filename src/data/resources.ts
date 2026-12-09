@@ -1,15 +1,5 @@
-import { seededRandom } from "../core/utils";
-import type { ResourceCategory, ResourceDeposit } from "../types";
-
-// Inlined to avoid pulling the Three.js rendering chain into non-DOM contexts.
-// Must stay byte-for-byte identical to nameHash in src/rendering/bodies.ts.
-function nameHash(str: string): number {
-	let h = 5381;
-	for (let i = 0; i < str.length; i++) {
-		h = ((h << 5) + h + str.charCodeAt(i)) & 0x7fffffff;
-	}
-	return h;
-}
+import { nameHash, seededRandom } from "../core/utils";
+import type { ResourceCategory, ResourceDeposit, SystemData } from "../types";
 
 interface ResourceDef {
 	readonly id: string;
@@ -277,19 +267,33 @@ const SOL_STARTER_SEAMS: Record<string, { id: string; quantity: number; access: 
 	Europa: { id: "nemorin", quantity: 750, access: 0.15 },
 };
 
+function starterDeposit(seam: (typeof SOL_STARTER_SEAMS)[string]): ResourceDeposit {
+	return {
+		resourceId: seam.id,
+		quantity: seam.quantity,
+		accessibility: seam.access,
+		minSurveyLevel: surveyLevelFromAccess(seam.access),
+		mined: 0,
+	};
+}
+
 export function getSolStarterSeams(bodyName: string): ResourceDeposit[] {
 	const seam = SOL_STARTER_SEAMS[bodyName];
-	return seam
-		? [
-				{
-					resourceId: seam.id,
-					quantity: seam.quantity,
-					accessibility: seam.access,
-					minSurveyLevel: surveyLevelFromAccess(seam.access),
-					mined: 0,
-				},
-			]
-		: [];
+	return seam ? [starterDeposit(seam)] : [];
+}
+
+export function assignFrontierSeams(
+	steppingStone: string,
+	rocky: string,
+	belt: string,
+	cryoMoon: string,
+): NonNullable<SystemData["frontierSeams"]> {
+	return {
+		[steppingStone]: starterDeposit(SOL_STARTER_SEAMS.Luna),
+		[rocky]: starterDeposit(SOL_STARTER_SEAMS.Mars),
+		[belt]: starterDeposit(SOL_STARTER_SEAMS.Ceres),
+		[cryoMoon]: starterDeposit(SOL_STARTER_SEAMS.Europa),
+	};
 }
 
 // --- Deposit generation ---
@@ -323,6 +327,7 @@ const FROST_LINE_AU = 2.7;
 
 interface PoolContext {
 	luminosity?: number;
+	frontierSeam?: ResourceDeposit;
 	isSol?: boolean;
 	distanceAU: number; // distance from star
 	parentDistanceAU?: number; // parent planet's distance (for moons)
@@ -600,7 +605,11 @@ export function generateDeposits(
 	// is uniformly distributed regardless of the combined seed magnitude.
 	rng();
 
-	const deposits = ctx?.isSol ? getSolStarterSeams(bodyName) : [];
+	const deposits = ctx?.frontierSeam
+		? [{ ...ctx.frontierSeam }]
+		: ctx?.isSol
+			? getSolStarterSeams(bodyName)
+			: [];
 	const starterResource = deposits[0]?.resourceId;
 	// 35% chance of no procedural deposits. Guaranteed seams still exist.
 	if (rng() < 0.35) return deposits;

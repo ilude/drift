@@ -3,13 +3,18 @@ import type { ComponentCategory } from "./components";
 import type { DesignRole } from "./ship-designs";
 
 export interface MissionPreset {
+	id: string;
 	role: DesignRole;
 	label: string;
-	drive: { priority: "thrust" | "efficiency"; powerPct: number; sizeHS: number };
-	systems: readonly { category: ComponentCategory; count: number }[];
+	drive: { priority: "thrust" | "efficiency"; powerPct: number; sizeHS: number; tierId?: string };
+	systems: readonly (
+		| { category: ComponentCategory; count: number }
+		| { componentId: string; count: number }
+	)[];
 	goals: readonly (
 		| { metric: "surveyLevel" | "cargoCapacityKg" | "fuelCapacityKg"; min: number; warning: string }
 		| { metric: "roundTrip"; warning: string }
+		| { metric: "endurance"; warning: string }
 	)[];
 }
 
@@ -54,8 +59,44 @@ const coreSystems = [
 	{ category: "maintenance-bay", count: 1 },
 ] as const;
 
+const openingSystems = (ids: readonly string[]) =>
+	["bridge-standard", "reactor-fission", "sensor-basic", ...ids].map((componentId) => ({
+		componentId,
+		count: 1,
+	}));
+const openingGoals: MissionPreset["goals"] = [
+	{ metric: "surveyLevel", min: 1, warning: "Mount a survey suite to discover deposits." },
+	{ metric: "roundTrip", warning: "Aim for a return without refueling, even at opposition." },
+	{
+		metric: "endurance",
+		warning: "Allow time to survey and return before the crew's deployment limit.",
+	},
+];
+
+export const OPENING_PRESETS = [
+	{
+		id: "local-hopper",
+		role: "surveyor",
+		label: "Local Hopper",
+		description: "Survey the local moon and haul kits or ore.",
+		drive: { priority: "thrust", tierId: "conventional", powerPct: 100, sizeHS: 5 },
+		systems: openingSystems(["crew-small", "fuel-small", "cargo-small"]),
+		goals: openingGoals,
+	},
+	{
+		id: "system-surveyor",
+		role: "surveyor",
+		label: "System Surveyor",
+		description: "Chart distant planets, belts and outer moons early.",
+		drive: { priority: "thrust", tierId: "conventional", powerPct: 100, sizeHS: 15 },
+		systems: openingSystems(["crew-standard", "fuel-standard", "maint-basic"]),
+		goals: openingGoals,
+	},
+] as const satisfies readonly (MissionPreset & { description: string })[];
+
 export const DESIGN_PRESETS: readonly MissionPreset[] = [
 	{
+		id: "surveyor",
 		role: "surveyor",
 		label: "Surveyor",
 		drive: { priority: "thrust", powerPct: 100, sizeHS: 10 },
@@ -70,6 +111,7 @@ export const DESIGN_PRESETS: readonly MissionPreset[] = [
 		],
 	},
 	{
+		id: "freighter",
 		role: "freighter",
 		label: "Freighter",
 		drive: { priority: "efficiency", powerPct: 50, sizeHS: 25 },
@@ -84,6 +126,7 @@ export const DESIGN_PRESETS: readonly MissionPreset[] = [
 		],
 	},
 	{
+		id: "tanker",
 		role: "tanker",
 		label: "Tanker",
 		drive: { priority: "efficiency", powerPct: 50, sizeHS: 25 },
@@ -94,10 +137,12 @@ export const DESIGN_PRESETS: readonly MissionPreset[] = [
 		],
 	},
 	{
+		id: "custom",
 		role: "custom",
 		label: "Custom",
 		drive: { priority: "thrust", powerPct: 100, sizeHS: 10 },
 		systems: [...coreSystems, { category: "fuel-tank", count: 1 }],
 		goals: [],
 	},
+	...OPENING_PRESETS,
 ];

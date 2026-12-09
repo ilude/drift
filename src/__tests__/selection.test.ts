@@ -105,14 +105,16 @@ describe("formatShipAction", () => {
 		expect(formatShipAction(ship)).toBe("In transit to Jupiter");
 	});
 
-	it("shows Surveying when orbiting with survey in progress", () => {
+	it.each([
+		-2, 0, 40,
+	])("shows Surveying when the scan is active and started at day %d", (startTime) => {
 		state.simTime = new GameClock(50);
 		const ship = mockShip({
 			shipState: "orbiting",
 			action: {
 				type: "survey-nearest",
 				commandId: null,
-				startTime: 40,
+				startTime,
 				duration: 20,
 				progress: 0.5,
 				target: "Mars",

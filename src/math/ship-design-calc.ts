@@ -62,6 +62,17 @@ export function computeShipResourceCost(design: {
 	return cost;
 }
 
+export function computeShipSalvage(
+	design: Parameters<typeof computeShipResourceCost>[0],
+	cargo: Record<string, number> = {},
+): Record<string, number> {
+	const salvage = { ...cargo };
+	for (const [id, amount] of Object.entries(computeShipResourceCost(design))) {
+		salvage[id] = (salvage[id] ?? 0) + amount * 0.3;
+	}
+	return salvage;
+}
+
 export function formatMass(kg: number): string {
 	return kg >= 1000 ? `${(kg / 1000).toLocaleString()} t` : `${kg.toLocaleString()} kg`;
 }
@@ -399,9 +410,23 @@ function researchName(id: string | null): string {
 	return findResearch(id)?.name ?? "additional";
 }
 
+function componentLockReason(
+	def: ComponentDef,
+	techs: ReadonlySet<string> | undefined,
+	finds: readonly string[],
+): string | undefined {
+	const missing = [def.prerequisiteTech, ...(def.additionalTechs ?? [])].find((tech) =>
+		isLocked(tech, techs),
+	);
+	if (missing) return `${def.name} requires ${researchName(missing)} research.`;
+	if (def.prerequisiteFind && !finds.includes(def.prerequisiteFind))
+		return `${def.name} requires resolving the Magnetospheric Ribbon.`;
+}
+
 function validateComponents(
 	components: readonly ShipDesignComponent[],
 	researchedTechs?: ReadonlySet<string>,
+	finds: readonly string[] = [],
 ): DesignIssue[] {
 	const issues: DesignIssue[] = [];
 	const add = (code: string, message: string, fix: DesignFix) =>
@@ -419,12 +444,8 @@ function validateComponents(
 			add("invalid-component-count", `${def.name} needs a positive whole count.`, remove);
 			continue;
 		}
-		const missing = [def.prerequisiteTech, ...(def.additionalTechs ?? [])].find((tech) =>
-			isLocked(tech, researchedTechs),
-		);
-		if (missing) {
-			add("locked-component", `${def.name} requires ${researchName(missing)} research.`, remove);
-		}
+		const locked = componentLockReason(def, researchedTechs, finds);
+		if (locked) add("locked-component", locked, remove);
 		categories.add(def.category);
 		if (isBridge(def)) bridgeCount += count;
 	}
@@ -501,12 +522,13 @@ export function evaluateDesign(
 	draft: DesignDraft,
 	researchedTechs: ReadonlySet<string>,
 	yardResources?: Readonly<Record<string, number>>,
+	finds?: readonly string[],
 ): {
 	stats: DesignStats | null;
 	issues: DesignIssue[];
 } {
 	const { engineDesign, engineCount, components, hullMaterial } = draft;
-	const issues = validateComponents(components, researchedTechs);
+	const issues = validateComponents(components, researchedTechs, finds);
 	const hull = getHullMaterial(hullMaterial);
 	if (isLocked(hull.prerequisiteTech, researchedTechs))
 		issues.push({

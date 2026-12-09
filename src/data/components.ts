@@ -217,6 +217,7 @@ export type ComponentCategory =
 	| "computing";
 
 export interface ComponentDef extends OperationalHooks {
+	readonly prerequisiteFind?: "sensor-ribbon";
 	readonly transitDrawMW?: number;
 	readonly replenishmentMultiplier?: number;
 	readonly additionalTechs?: readonly string[];
@@ -462,6 +463,19 @@ export const COMPONENT_DEFS: readonly ComponentDef[] = [
 		prerequisiteTech: null,
 		surveyLevel: 1,
 		surveySpeed: 1,
+	},
+	{
+		id: "sensor-ribbon",
+		name: "Ribbon-Tuned Sensor",
+		category: "sensor-suite",
+		massKg: 800,
+		crewRequired: 2,
+		powerDrawMW: 4,
+		surveyLevel: 2,
+		surveySpeed: 1.5,
+		prerequisiteTech: null,
+		prerequisiteFind: "sensor-ribbon",
+		description: "Resonant detector tuned using the Magnetospheric Ribbon field data.",
 	},
 	{
 		id: "sensor-improved",
@@ -837,8 +851,13 @@ export function getHullMaterial(id?: HullMaterialId): HullMaterialDef {
 	return HULL_MATERIALS.find((material) => material.id === id) ?? HULL_MATERIALS[0];
 }
 
-export function isComponentUnlocked(def: ComponentDef, techs: ReadonlySet<string>): boolean {
+export function isComponentUnlocked(
+	def: ComponentDef,
+	techs: ReadonlySet<string>,
+	finds: readonly string[] = [],
+): boolean {
 	return (
+		(!def.prerequisiteFind || finds.includes(def.prerequisiteFind)) &&
 		(def.prerequisiteTech === null || techs.has(def.prerequisiteTech)) &&
 		(def.additionalTechs?.every((id) => techs.has(id)) ?? true)
 	);
@@ -854,8 +873,11 @@ export function getUnlockedEngineTiers(researchedTechs: ReadonlySet<string>): En
 	);
 }
 
-export function getUnlockedComponents(researchedTechs: ReadonlySet<string>): ComponentDef[] {
-	return COMPONENT_DEFS.filter((c) => isComponentUnlocked(c, researchedTechs));
+export function getUnlockedComponents(
+	researchedTechs: ReadonlySet<string>,
+	finds?: readonly string[],
+): ComponentDef[] {
+	return COMPONENT_DEFS.filter((c) => isComponentUnlocked(c, researchedTechs, finds));
 }
 
 export function findEngineTier(tierId: string): EngineTierDef | undefined {

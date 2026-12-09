@@ -261,9 +261,11 @@ function partRow(part: Part): string {
 	const power = part.powerMW ? `+${part.powerMW}` : `−${part.powerDrawMW}`;
 	const lock = part.research
 		? `${part.research.name} · ${part.research.rpCost} RP`
-		: "Research required";
+		: "Resolve the Magnetospheric Ribbon";
 	const controls = part.locked
-		? `<button data-tech="${escapeHTML(part.research?.id ?? "")}" type="button">View research</button>`
+		? part.research
+			? `<button data-tech="${escapeHTML(part.research.id)}" type="button">View research</button>`
+			: ""
 		: `<div class="row"><button data-step="-1" type="button" aria-label="Remove ${escapeHTML(part.name)}">−</button><output>0</output><button data-step="1" type="button" aria-label="Add ${escapeHTML(part.name)}">+</button></div>`;
 	return `<div class="part${part.locked ? " muted" : ""}" data-part="${escapeHTML(part.id)}">
 		<div><strong>${escapeHTML(part.name)}</strong><small>${formatMass(part.massKg)} · ${power} MW · ${part.crewRequired} crew · ${escapeHTML(unitCapability(part))}</small>
@@ -411,21 +413,23 @@ function engineSummary(engine: DesignerPreview["engine"]): string {
 }
 
 function libraryRows(snapshot: DesignerSnapshot, archived: boolean): string {
-	const sections = snapshot.presets.map(({ role, label }) => {
-		const entries = snapshot.shipDesigns.filter(
-			(design) => (design.role ?? "custom") === role && (archived || !design.obsolete),
-		);
-		if (!entries.length) return "";
-		return `<h3>${label}</h3>${entries
-			.map(
-				(design) => `<article class="card" data-hull="${escapeHTML(design.id)}">
+	const sections = snapshot.presets
+		.filter(({ id, role }) => id === role)
+		.map(({ role, label }) => {
+			const entries = snapshot.shipDesigns.filter(
+				(design) => (design.role ?? "custom") === role && (archived || !design.obsolete),
+			);
+			if (!entries.length) return "";
+			return `<h3>${label}</h3>${entries
+				.map(
+					(design) => `<article class="card" data-hull="${escapeHTML(design.id)}">
 			<strong>${escapeHTML(design.name)}</strong> <span class="badge">v${design.revision}</span>${design.obsolete ? " <small>Archived</small>" : ""}
 			<div class="row"><button data-library="revise" type="button">Revise</button>
 			<button data-library="archive" type="button">${design.obsolete ? "Restore" : "Archive"}</button>
 			<button data-library="queue" type="button" ${design.obsolete ? "disabled" : ""}>Queue at Yard</button></div></article>`,
-			)
-			.join("")}`;
-	});
+				)
+				.join("")}`;
+		});
 	return sections.join("") || '<p class="muted">No designs. Start with a mission preset.</p>';
 }
 
@@ -515,7 +519,10 @@ export function mountDesignBuilder(popup: Window): void {
 			? `Revising ${parent.name} v${parent.revision}. Saving creates a new revision.`
 			: "New design. Saving publishes revision v1.";
 		for (const element of get("presets").querySelectorAll("button")) {
-			element.setAttribute("aria-pressed", String(element.dataset.role === draft?.role));
+			element.setAttribute(
+				"aria-pressed",
+				String(element.dataset.presetId === (draft?.presetId ?? draft?.role)),
+			);
 		}
 		const queued = snap?.shipDesigns.find((design) => design.id === queueDesignId);
 		get("queue-target").textContent = queued
@@ -589,10 +596,13 @@ export function mountDesignBuilder(popup: Window): void {
 		requestPreview();
 	}
 
-	function syncRouteOptions(names: string[], starting: boolean): void {
+	function syncRouteOptions(
+		{ bodies: names, homeworldBodyName }: DesignerSnapshot,
+		starting: boolean,
+	): void {
 		const bodies: [string, string][] = names.map((name) => [name, name]);
-		const [first, other] =
-			names.includes("Earth") && names.includes("Mars") ? ["Earth", "Mars"] : names;
+		const first = names.includes(homeworldBodyName) ? homeworldBodyName : names[0];
+		const other = names.includes("Mars") ? "Mars" : names.find((name) => name !== first);
 		setOptions(select("origin"), bodies, starting ? first : undefined);
 		setOptions(select("destination"), bodies, starting ? other : undefined);
 	}
@@ -604,7 +614,7 @@ export function mountDesignBuilder(popup: Window): void {
 		setHTML(
 			"presets",
 			next.presets
-				.map(({ role, label }) => `<button data-role="${role}" type="button">${label}</button>`)
+				.map(({ id, label }) => `<button data-preset-id="${id}" type="button">${label}</button>`)
 				.join(""),
 		);
 		setHTML("components", renderCatalog(next.components));
@@ -618,7 +628,7 @@ export function mountDesignBuilder(popup: Window): void {
 			select("yard"),
 			next.yards.length ? next.yards.map((name) => [name, name]) : [["", "No eligible shipyard"]],
 		);
-		syncRouteOptions(next.bodies, starting);
+		syncRouteOptions(next, starting);
 		if (!draft && next.presets[0]) updateDraft(next.presets[0].draft);
 		else {
 			updateTuning(draft?.engineSpec);
@@ -714,7 +724,7 @@ export function mountDesignBuilder(popup: Window): void {
 	}
 
 	onClick("presets", (target) => {
-		const preset = snap?.presets.find(({ role }) => role === target.dataset.role);
+		const preset = snap?.presets.find(({ id }) => id === target.dataset.presetId);
 		if (preset) updateDraft(preset.draft);
 	});
 	onClick("library", (target) => {
@@ -727,6 +737,7 @@ export function mountDesignBuilder(popup: Window): void {
 					{
 						name: design.name,
 						role: design.role ?? "custom",
+						presetId: design.presetId,
 						engineCount: design.engineCount,
 						engineDesignId: design.engineDesignId,
 						components: design.components,

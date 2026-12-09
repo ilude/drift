@@ -1,16 +1,26 @@
 import {
+	AU_TO_KM,
 	burnAcceleration,
+	fuelAfterStation,
 	planRoundTrip,
 	planTransferLeg,
 	type stationFuelUse,
 } from "../math/ship-physics";
 import { bodyAUFromPosition, distanceKmBetween } from "../math/transfer";
 import type { BodyEntry, ShipEntry } from "../types";
-import { missionStepStation } from "./cargo";
-import { findAsteroidEntity, findBody, findByMesh } from "./entities";
+import {
+	canPlanRescue,
+	canPlanSalvage,
+	getWreckSalvageLoadDays,
+	missionStepStation,
+} from "./cargo";
+import { getPendingCrisis } from "./crises";
+import { entityPositionAU, findAsteroidEntity, findBody, findByMesh } from "./entities";
 import { disembarkArrivingPersonnel, updateCaptainLocation } from "./personnel";
-import { resolveShipPhysics } from "./ship-utils";
+import { getStationFuelUse, resolveShipPhysics } from "./ship-utils";
+import { getDepartureWeatherHold } from "./site-profiles";
 import { gameLog, state } from "./state";
+import { handleWreckPickup, nearestRescuePort, type WreckState } from "./wrecks";
 
 // Station-keeping drift speed (~1 rotation/year, visual only)
 const SHIP_LOCAL_SPEED = (Math.PI * 2) / 365;
@@ -59,6 +69,14 @@ export function resolveTransferBody(hostName: string): BodyEntry | undefined {
 	return undefined;
 }
 
+function routeDistanceKm(origin: BodyEntry, target: BodyEntry, day = state.simTime.days): number {
+	const from = entityPositionAU(origin.data.name, day);
+	const to = entityPositionAU(target.data.name, day);
+	return from && to
+		? Math.hypot(from.x - to.x, from.y - to.y, from.z - to.z) * AU_TO_KM
+		: distanceKmBetween(origin, target);
+}
+
 export function estimateShipLeg(
 	ship: ShipEntry,
 	target: BodyEntry,
@@ -66,9 +84,10 @@ export function estimateShipLeg(
 	fuelKg = ship.fuelKg,
 	fleetLeg = false,
 	fuelBudgetKg = fuelKg,
+	day = state.simTime.days,
 ) {
 	if (!origin) return null;
-	const distanceKm = distanceKmBetween(origin, target);
+	const distanceKm = routeDistanceKm(origin, target, day);
 	return planTransferLeg(
 		distanceKm,
 		{
@@ -91,8 +110,8 @@ export function estimateShipRoundTrip(
 	const host = resolveTransferBody(ship.stationTarget ?? ship.hostPlanetName);
 	if (!host) return null;
 	return planRoundTrip(
-		distanceKmBetween(host, target),
-		distanceKmBetween(target, returnTo),
+		routeDistanceKm(host, target),
+		routeDistanceKm(target, returnTo),
 		{
 			...resolveTransferPhysics(ship),
 			fuelKg,
@@ -100,6 +119,52 @@ export function estimateShipRoundTrip(
 		},
 		state.fuelBurnMultiplier,
 		stationUse,
+	);
+}
+
+/** Quote the legs the installed mission will fly, including fuel used while loading salvage. */
+export function quoteWreckMission(ship: ShipEntry, wreck: WreckState, rescue: boolean) {
+	if (ship.shipState !== "orbiting" || !(rescue ? canPlanRescue : canPlanSalvage)(ship, wreck))
+		return null;
+	const target = resolveTransferBody(wreck.bodyName);
+	if (!target) return null;
+	const outbound = quoteWreckOutbound(ship, target);
+	if (!outbound) return null;
+	const days = outbound.transferDays;
+	const arrivalDay = state.simTime.days + days;
+	if (arrivalDay >= (rescue ? (wreck.rescueDeadlineDay ?? -Infinity) : wreck.decayEndDay))
+		return null;
+	const port = nearestRescuePort(wreck.bodyName, arrivalDay);
+	if (!port) return null;
+	const loadingDays = rescue ? 0 : getWreckSalvageLoadDays(ship, wreck);
+	const fuelAtWreck = ship.fuelKg - outbound.totalFuelKg;
+	return canReturnFromWreck(ship, target, port, { loadingDays, fuelAtWreck, arrivalDay })
+		? { port, days }
+		: null;
+}
+
+function quoteWreckOutbound(ship: ShipEntry, target: BodyEntry) {
+	return (ship.stationTarget ?? ship.hostPlanetName) === target.data.name
+		? { transferDays: 0, totalFuelKg: 0 }
+		: estimateShipLeg(ship, target);
+}
+
+function canReturnFromWreck(
+	ship: ShipEntry,
+	target: BodyEntry,
+	port: string,
+	{
+		loadingDays,
+		fuelAtWreck,
+		arrivalDay,
+	}: { loadingDays: number; fuelAtWreck: number; arrivalDay: number },
+): boolean {
+	if (port === target.data.name) return true;
+	const returnTo = resolveTransferBody(port);
+	const fuel = fuelAfterStation(fuelAtWreck, getStationFuelUse(ship, loadingDays, false, true));
+	return (
+		!!returnTo &&
+		!!estimateShipLeg(ship, returnTo, target, fuel, false, fuel, arrivalDay + loadingDays)
 	);
 }
 
@@ -113,6 +178,12 @@ export function commitTransferSim(entry: ShipEntry, gameDays: number, targetName
 	// Preserve original timing for UI display (not reset by re-spline)
 	if (entry.shipState !== "transferring") {
 		entry.transferOrigin = entry.stationTarget ?? entry.hostPlanetName;
+		entry.physicalOriginBodyName = entry.transferOrigin;
+		entry.physicalStartTime = state.simTime.days;
+		entry.physicalDurationDays = gameDays;
+		entry.transferArrivalNotBeforeDay = undefined;
+		entry.visualStartTime = undefined;
+		entry.visualDurationDays = undefined;
 		entry.transferDisplayStart = state.simTime.days;
 		entry.transferDisplayDays = gameDays;
 	}
@@ -128,14 +199,28 @@ export function commitTransferSim(entry: ShipEntry, gameDays: number, targetName
  * Does not touch mesh position or trail geometry — call this before visual cleanup.
  */
 function arrivalTarget(entry: ShipEntry): string | null {
-	return entry.status || entry.maintenance.hullIntegrity <= 0 || entry.shipState !== "transferring"
+	return entry.status ||
+		entry.maintenance.hullIntegrity <= 0 ||
+		entry.shipState !== "transferring" ||
+		getPendingCrisis(entry)?.id === "reactor-scram"
 		? null
 		: entry.transferTarget;
+}
+
+export function isShipTransferDue(entry: ShipEntry): boolean {
+	return state.simTime.days - entry.transferStartTime >= entry.transferTimeDays;
 }
 
 export function completeTransferSim(entry: ShipEntry): string {
 	const transferTarget = arrivalTarget(entry);
 	if (!transferTarget) return "";
+	const arrivalDay = Math.min(
+		state.simTime.days,
+		Math.max(
+			entry.transferStartTime + entry.transferTimeDays,
+			entry.transferArrivalNotBeforeDay ?? -Infinity,
+		),
+	);
 	const [target, targetFound] = findBody(transferTarget);
 
 	entry.shipState = "orbiting";
@@ -154,14 +239,21 @@ export function completeTransferSim(entry: ShipEntry): string {
 	) {
 		const parent = findByMesh(target.parentMesh);
 		entry.hostPlanetName = parent ? parent.data.name : transferTarget;
-		// A flyby or survey at a non-colony moon is not a visit to the parent colony.
-		if (parent && state.colonies.has(parent.data.name)) entry.stationTarget = transferTarget;
+		// Stay at the actual moon for service, survey and the next leg's fuel quote.
+		if (parent) entry.stationTarget = transferTarget;
 	} else {
 		entry.hostPlanetName = transferTarget;
 	}
 	disembarkArrivingPersonnel(entry, transferTarget);
+	handleWreckPickup(entry, arrivalDay);
 	entry.transferTarget = null;
 	entry.transferOrigin = undefined;
+	entry.physicalOriginBodyName = undefined;
+	entry.physicalStartTime = undefined;
+	entry.physicalDurationDays = undefined;
+	entry.transferArrivalNotBeforeDay = undefined;
+	entry.visualStartTime = undefined;
+	entry.visualDurationDays = undefined;
 	entry.transferFuelTotal = 0;
 	entry.transferAccelG = undefined;
 	entry.pendingTransfer = null;
@@ -192,20 +284,6 @@ export function computeAdjustedFuelBudget(
 }
 
 /**
- * Adjust transfer fuel budget and timing after a mid-transfer re-spline.
- * Proportionally reduces fuel budget for the remaining portion of the transfer.
- */
-export function adjustTransferBudget(entry: ShipEntry, remainingDays: number): void {
-	entry.transferFuelTotal = computeAdjustedFuelBudget(
-		entry.transferFuelTotal,
-		entry.transferTimeDays,
-		remainingDays,
-	);
-	entry.transferStartTime = state.simTime.days;
-	entry.transferTimeDays = remainingDays;
-}
-
-/**
  * Initiate a transfer from a ship to a target body.
  * Computes fuel cost using the additive model (rocket equation + operational burn).
  * If full acceleration is unaffordable, the commander throttles down automatically.
@@ -227,19 +305,20 @@ export function initiateTransfer(
 		return false;
 
 	const host = resolveTransferBody(entry.stationTarget ?? entry.hostPlanetName);
-	if (!host) return false;
-
-	if (distanceKmBetween(host, targetEntry) < 1) return false;
-	const cost = estimateShipLeg(
-		entry,
-		targetEntry,
-		host,
-		entry.fuelKg,
-		fleetLeg,
-		Math.min(entry.fuelKg, fuelBudgetKg),
-	);
+	if (!host || routeDistanceKm(host, targetEntry) < 1) return false;
+	const weatherHold = getDepartureWeatherHold(entry, targetEntry.data.name);
+	const cost = weatherHold
+		? null
+		: estimateShipLeg(
+				entry,
+				targetEntry,
+				host,
+				entry.fuelKg,
+				fleetLeg,
+				Math.min(entry.fuelKg, fuelBudgetKg),
+			);
 	if (!cost) {
-		if (showUI) _showStatus?.("Insufficient fuel for transfer at any acceleration");
+		if (showUI) _showStatus?.(weatherHold ?? "Insufficient fuel for transfer at any acceleration");
 		return false;
 	}
 	const maxAccelG = resolveTransferPhysics(entry).accelG;

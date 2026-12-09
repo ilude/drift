@@ -47,6 +47,7 @@ export interface OperationalProfile {
 }
 
 export interface ShipDesign extends Readonly<ShipStats> {
+	readonly presetId?: string;
 	readonly hullMaterial?: HullMaterialId;
 	readonly role?: DesignRole;
 	readonly id: string;

@@ -12,6 +12,8 @@ import {
 } from "../core/notifications";
 import { state } from "../core/state";
 
+const defaultCrisisPause = state.notificationPauseConfig.crisis;
+
 function resetState() {
 	state.notifications = [];
 	state.simTime = new GameClock(100);
@@ -35,6 +37,7 @@ function resetState() {
 		"fleet-diverted": false,
 		"scientist-graduated": false,
 		"personnel-graduated": false,
+		crisis: defaultCrisisPause,
 	};
 	clearNotifications();
 }
@@ -45,6 +48,15 @@ describe("notifications", () => {
 	});
 
 	describe("addNotification", () => {
+		it("pauses for pending officer crises by default, but not for outcomes", () => {
+			expect(shouldPause("crisis")).toBe(true);
+			addNotification("crisis", "Decision needed", { shipName: "Scout" });
+			expect(state.timeSpeed).toBe(0);
+			state.timeSpeed = 30;
+			addNotification("crisis", "Limped in", { shipName: "Scout", cause: "outcome" });
+			expect(state.timeSpeed).toBe(30);
+		});
+
 		it("creates a notification with correct fields", () => {
 			addNotification("low-fuel", "Fuel is low");
 			expect(state.notifications).toHaveLength(1);

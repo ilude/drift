@@ -78,7 +78,7 @@ core/utils.ts, math/orbit.ts, math/visual.ts  (pure math, no app imports)
 
 **Key modules:**
 - `src/types.ts` — Shared interfaces: BodyEntry, ShipEntry, ShipIntent, CommandEntry, MissionStep, AppState, ResolvedEntity, EngineDesign, ShipDesign
-- `src/core/state.ts` — Single centralized state object, save/restore to localStorage (SAVE_VERSION 11, ships, colonies, personnel, fleets, research and ship designs)
+- `src/core/state.ts` — Single centralized state object, save/restore to localStorage (SAVE_VERSION 13, homeworld, frontier state, ships, colonies, personnel, fleets, research and ship designs)
 - `src/core/governor.ts`: Pure Governor policy recommendations and quality bonuses; the colony tick owns queuing and decision logs.
 - `src/core/fleets.ts`: Fleet membership, captain appointments, shared-leg preflight and per-order completion barriers.
 - `src/core/result.ts` — Go-style `Result<T>` helpers: `ok(v)` → `[v, true]`, `err()` → `[null, false]`
@@ -90,7 +90,7 @@ core/utils.ts, math/orbit.ts, math/visual.ts  (pure math, no app imports)
 - `src/core/notifications.ts` — Notification system with coalescing, smart pause, FIFO cap (200 entries). Notification types include ship events (low-fuel, malfunction, etc.) and colony warnings (colony-understaffed, colony-idle, colony-blocked).
 - `src/math/orbit.ts` — Kepler solver (meanToTrue), orbital mechanics primitives
 - `src/core/ship-utils.ts` — `resolveShipPhysics(ship)` resolves ShipEntry to ShipPhysicsState (accelG, ispS) from design or legacy ENGINE_TYPES fallback.
-- `src/core/cargo.ts` — Cargo hold management and mission order execution. Loading/unloading at 1000 kg/day. Flat-packed items weigh 500 kg each; resources weigh 1 kg. `getCargoWeightKg()`, `getCargoCapacityKg()`, `tickCargoTransfer()`.
+- `src/core/cargo.ts` — Cargo hold management and mission order execution. Loading/unloading at 1000 kg/day. Flat packs use catalog mass; raw resources weigh 1 kg per unit and strategic supplies weigh 0.2 kg per unit. `getCargoWeightKg()`, `getCargoCapacityKg()`, `tickCargoTransfer()`.
 - `src/core/game-clock.ts` — `GameClock` class: float64 days since epoch (2038-01-20), accessors for days/seconds/Date, formatted date strings.
 - `src/core/survey-planner.ts` — Multi-ship survey planning with lookahead intent claiming. `computeSurveyPlan()`, `advanceSurveyPlan()`, `clearSurveyPlan()`. Throttles acceleration when fuel is limited.
 - `src/core/transfers.ts` — `initiateTransfer()` entry point for starting ship transfers. Computes fuel cost (additive model: rocket equation + operational burn), auto-throttles acceleration when fuel is tight, delegates visual commit to rendering layer via hooks.
@@ -156,7 +156,7 @@ core/utils.ts, math/orbit.ts, math/visual.ts  (pure math, no app imports)
 - **Construction resource costs:** Each installation type has a `resourceCost?: Record<string, number>` on its `ConstructionDefinition`. BP accumulates normally, but completion blocks if the colony's stockpile lacks required resources. Use `canAffordConstruction(colony, installationId)` to check. Costs range from 250 (mine) to 1600 (shipyard) total resources.
 - **Colony warning notifications:** `checkColonyWarnings()` runs after each colony tick. Warns on severe understaffing (<50%), idle factories/labs (capacity with no projects), and resource-blocked construction. Uses a 30-day rate limiter (`lastWarningDay` Map) to prevent spam. Warning types: `colony-understaffed`, `colony-idle`, `colony-blocked`.
 - **Pre-filled trails:** Comets, Dwarf Planets, Centaurs, and Asteroids get trails pre-filled on creation by computing past orbital positions backwards (orbits hidden by default). Comet trail buffer is 1200 points (vs 400 for others). Sample rate scales with zoom level.
-- **Save system:** Manual save only via header "Save" button. No auto-save on unload. Game always starts fresh with Sol system and default ships.
+- **Save system:** Manual save and load via the header controls. Fresh Sol and generated systems start paused at their homeworld with no ships. Fleet Demo is explicit: use the system menu or `?start=fleet-demo`. Loading a save does not place demo ships.
 - **Render-on-demand:** 30fps cap; render loop stops when paused and resumes on input (wake-render event).
 - **No circular imports.** Pure math modules have zero app imports.
 - **Biome enforced:** Linter + formatter. Tabs, double quotes, trailing commas. Zero warnings policy. Config in `biome.json`.

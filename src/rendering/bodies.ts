@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { rebuildEntityMaps } from "../core/entities";
 import { state } from "../core/state";
-import { seededRandom } from "../core/utils";
+import { bodyEpochAngle, seededRandom } from "../core/utils";
 import { estimateMass } from "../data/system-generator";
 import {
 	generateTrailPositions,
@@ -27,14 +27,6 @@ import type {
 } from "../types";
 import { cometGroup, labelContainer, scene, trailGroups } from "./scene";
 import { createStarMaterial, generateBodyTexture, generateCloudTextureForBody } from "./textures";
-
-export function nameHash(str: string): number {
-	let h = 5381;
-	for (let i = 0; i < str.length; i++) {
-		h = ((h << 5) + h + str.charCodeAt(i)) & 0x7fffffff;
-	}
-	return h;
-}
 
 export function isInKirkwoodGap(
 	au: number,
@@ -340,9 +332,9 @@ function createOrbitRingIfNeeded(
 	return { orbitLine, orbitRadius };
 }
 
-function createBody(data: BodyData, parentMesh: THREE.Mesh | null): PlanetEntry {
+function createBody(data: BodyData, orbitalParent?: PlanetEntry): PlanetEntry {
 	const isStar = data.type === "Star";
-	const isMoon = !!parentMesh;
+	const isMoon = !!orbitalParent;
 
 	const size = isMoon ? MOON_SIZE : bodySize(data.radius, isStar);
 
@@ -386,9 +378,10 @@ function createBody(data: BodyData, parentMesh: THREE.Mesh | null): PlanetEntry 
 		orbitRadius,
 		labelDiv,
 		trail,
-		angle: seededRandom(nameHash(data.name))() * Math.PI * 2,
+		angle: bodyEpochAngle(data.name),
 		speed: orbitSpeed(data.period),
-		parentMesh,
+		parentMesh: orbitalParent?.mesh ?? null,
+		orbitalParent,
 		moons: [],
 		isMoon,
 		...(isStar ? {} : { survey: { surveyLevel: 0, deposits: [] } }),
@@ -409,10 +402,7 @@ function createBody(data: BodyData, parentMesh: THREE.Mesh | null): PlanetEntry 
 
 	if (data.moons) {
 		data.moons.forEach((moonData) => {
-			const moonEntry = createBody(
-				{ ...moonData, type: "Moon" as const, moons: [] } as BodyData,
-				mesh,
-			);
+			const moonEntry = createBody({ ...moonData, type: "Moon", moons: [] }, entry);
 			entry.moons.push(moonEntry);
 		});
 	}
@@ -422,7 +412,7 @@ function createBody(data: BodyData, parentMesh: THREE.Mesh | null): PlanetEntry 
 
 export function createBodies(): void {
 	state.BODIES?.forEach((b) => {
-		if (!b.type || b.type !== "Moon") createBody(b, null);
+		if (!b.type || b.type !== "Moon") createBody(b);
 	});
 	rebuildEntityMaps();
 }
@@ -507,7 +497,7 @@ export function createComets(): void {
 			orbitRadius: 0,
 			labelDiv,
 			trail,
-			angle: seededRandom(nameHash(name))() * Math.PI * 2,
+			angle: bodyEpochAngle(name),
 			speed: orbitSpeed(period),
 			parentMesh: null,
 			moons: [] as BodyEntry[],
@@ -630,8 +620,9 @@ export function createAsteroidBelts(): AsteroidBeltEntry[] {
 
 			asteroids.push({
 				designation: `${prefix}-${String(i + 1).padStart(4, "0")}`,
-				au: Math.round(au * 1000) / 1000,
-				period: Math.round(period * 100) / 100,
+				epochAngle: angle,
+				au,
+				period,
 				diameter,
 				mass: estimateMass(diameter / 2, 3000),
 				survey: { surveyLevel: 0, deposits: [] },

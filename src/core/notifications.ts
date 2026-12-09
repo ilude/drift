@@ -21,6 +21,7 @@ function subjectKey(alert: AlertDetails): string {
 }
 
 function maybePause(alert: GameNotification): void {
+	if (alert.type === "crisis" && alert.cause === "outcome") return;
 	if (alert.type === "malfunction" && alert.severity !== "critical") return;
 	if (!state.notificationPauseConfig[alert.type]) return;
 	state.timeSpeed = 0;

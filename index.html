@@ -67,7 +67,7 @@
         <button type="button" class="header-clickable ctrl-btn" id="btn-fleets">Fleets</button>
         <button type="button" class="header-clickable ctrl-btn" id="btn-personnel">Personnel</button>
         <span class="header-sep">|</span>
-        <span class="header-clickable" id="btn-save">Save</span>
+        <button type="button" class="header-btn header-clickable" id="btn-save">Save</button>
         <button type="button" class="header-clickable ctrl-btn" id="btn-load" aria-describedby="last-local-save" disabled>Load</button>
         <span id="last-local-save"></span>
         <span style="flex:1"></span>
@@ -99,6 +99,7 @@
 
     <div id="system-switcher-dropdown" class="panel hidden">
         <div class="panel-header">Discovered Systems</div>
+        <button type="button" class="ctrl-btn" id="btn-fleet-demo">Sandbox: Fleet Demo</button>
         <div id="system-list"></div>
         <div class="panel-header">Discover New</div>
         <div id="discover-controls">
@@ -178,6 +179,11 @@
                 <span id="info-duration-value"></span>
             </div>
             <div id="info-site-profile" class="colony-stockpile hidden"></div>
+            <div id="info-crisis-card" class="colony-stockpile hidden"></div>
+            <div id="info-wreck-card" class="colony-stockpile hidden"></div>
+            <div id="info-ship-weather" class="colony-stockpile hidden"></div>
+            <div id="info-frontier-card" class="colony-stockpile hidden"></div>
+            <div id="colony-opening"></div>
             <div id="info-resources-section" class="hidden">
                 <div class="info-row">
                     <span class="info-label" id="info-survey-status"></span>
@@ -222,13 +228,22 @@
 
     <div id="view-menu-dropdown" class="panel hidden">
         <div class="panel-header">View</div>
-        <div class="view-menu-content"></div>
+        <div class="view-menu-content">
+            <div class="view-cat-toggles" id="view-global-toggles">
+                <div class="overlay-toggle-row">
+                    <label class="view-toggle"><input type="checkbox" id="view-overlays" checked> Overlays</label>
+                    <small class="route-legend">Teal: Active · Amber: Stalled · Red: Urgent</small>
+                </div>
+            </div>
+        </div>
     </div>
 
     <div id="body-list-panel" class="panel">
         <div class="panel-header">System Bodies</div>
         <div id="body-list"></div>
     </div>
+
+    <details id="hud-charter" class="panel"></details>
 
     <div id="status-bar">
         <span id="zoom-display">Zoom: 1.00x</span>
